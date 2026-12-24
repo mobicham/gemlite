@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "kernel_type": "activation_quant",
+  "default_operation": "fp16_bf16_to_nvfp4",
+  "dispatch_profiles": [
+    {
+      "kernel_type": "activation_quant",
+      "for_operation": "dense_nvfp4_bf16",
+      "operation": "fp16_bf16_to_nvfp4",
+      "target": "sm_120a",
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "sm_count": 188,
+      "driver": "580.95.05",
+      "abi": "activation_nvfp4_v2",
+      "origin": "gemlite.quant_utils.scale_activations_nvfp4_triton_kernel",
+      "export": "gemlite.ptx.helper.export_activation",
+      "default_file": "act_quant_1x1024.ptx",
+      "autotuned_shapes": {
+        "64x39936x19968x5x0x0x1": "act_quant_1x512.ptx",
+        "256x39936x19968x5x0x0x1": "act_quant_1x2048.ptx",
+        "256x39936x19968x5x1x1x1": "act_quant_1x1024.ptx",
+        "1024x6656x6656x0x0x0x1": "act_quant_1x2048.ptx",
+        "1024x6656x6656x0x1x1x1": "act_quant_1x1024.ptx",
+        "1024x39936x19968x5x0x0x1": "act_quant_1x2048.ptx",
+        "1024x39936x19968x5x1x1x1": "act_quant_1x1024.ptx",
+        "2048x6656x6656x0x0x0x1": "act_quant_1x2048.ptx",
+        "2048x6656x6656x0x1x1x1": "act_quant_1x1024.ptx"
+      }
+    }
+  ],
+  "variants": [
+    {
+      "file": "act_quant_1x1024.ptx",
+      "body_sha256": "5ded695eb6691a16f68099527ed11301f40c0f426f55bca8ec7b24b09275d7ec",
+      "threads": 0,
+      "decode_vectors": 1
+    },
+    {
+      "file": "act_quant_1x512.ptx",
+      "body_sha256": "b4e4a4be15dc3e3c40724ced22dd241e8934ec4298ae6a13f60b3254ac5c25e8",
+      "threads": 64,
+      "decode_vectors": 2
+    },
+    {
+      "file": "act_quant_1x2048.ptx",
+      "body_sha256": "89dc652e681d8e7cfb41ba59d319df615523dab54c004ed2bda6df616d411a20",
+      "threads": 256,
+      "decode_vectors": 1
+    }
+  ],
+  "autotuned_shape_order": [
+    "M",
+    "input_stride",
+    "K",
+    "mode",
+    "dynamic",
+    "fused_alpha",
+    "aligned16"
+  ]
+}
