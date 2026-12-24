@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Torch adapter to the optional standalone CUDA Driver API library."""
+"""GemLite tensor frontend for the standalone CUDA Driver API library."""
 
 import ctypes as ct
 from functools import lru_cache
 import json
 import os
 from pathlib import Path
+from threading import Lock
 import weakref
 
 import torch
@@ -21,7 +22,7 @@ _autotune = "fast"
 
 
 def set_autotune(mode):
-    """Select fast, max or None for subsequent calls. Timed modes share winners."""
+    """Select fast, max or None before loading plans. Existing GEMM handles stay fixed."""
     global _autotune
     if mode in ("none", "None", "off"):
         mode = None
@@ -31,9 +32,7 @@ def set_autotune(mode):
         for dispatch in list(_dispatches):
             dispatch.set_autotune(mode or "none")
         _autotune = mode
-
-
-set_autotune(os.getenv("GEMLITE_PTX_AUTOTUNE", "fast"))
+        _cached_plan.cache_clear()
 
 
 # Keep ctypes callbacks alive for every dispatch using the Python adapter.
@@ -69,15 +68,24 @@ class _Buffers(ct.Structure):
 def _driver():
     path = Path(__file__).with_name("libgemlite_ptx.so")
     if not path.is_file():
-        raise RuntimeError(f"Build the optional PTX library with make -C {path.parent} libgemlite_ptx.so")
+        raise RuntimeError(f"Missing {path}. Reinstall the Linux wheel or run make -C {path.parent}")
     lib = ct.CDLL(str(path))
     ptr = ct.c_void_p
     lib.glptx_error.argtypes = []
     lib.glptx_error.restype = ct.c_char_p
+    lib.glptx_has_quantizer.argtypes = [ptr]
+    lib.glptx_can_fuse_alpha.argtypes = [ptr]
+    lib.glptx_load_quantizer.argtypes = [ptr, ct.POINTER(ptr)]
+    lib.glptx_release_quantizer.argtypes = [ptr]
+    lib.glptx_release_quantizer.restype = None
+    dims = [ct.c_int] * 4
+    lib.glptx_quantize_can_fuse.argtypes = [ptr, *dims, ct.c_uint64, ct.c_uint64]
+    lib.glptx_quantize_for_gemm.argtypes = [ptr, *dims, *([ct.c_uint64] * 6), ptr]
     lib.glptx_plan_format.argtypes = [ptr]
     lib.glptx_plan_format.restype = ct.POINTER(_Format)
     lib.glptx_plan_operation.argtypes = [ptr]
     lib.glptx_plan_operation.restype = ct.c_char_p
+    lib.glptx_bucket_m.argtypes = [ptr]
     lib.glptx_id.argtypes = [ptr]
     lib.glptx_id.restype = ct.c_char_p
     lib.glptx_load.argtypes = [ct.c_char_p, ct.c_int, ct.c_int, ct.c_int, ct.POINTER(ptr)]
@@ -150,26 +158,11 @@ class BoundGemm:
         return self.output
 
 
-@lru_cache(maxsize=1)
-def _torch_ops():
-    path = Path(__file__).with_name("libgemlite_ptx_torch.so")
-    if not path.is_file():
-        return None
-    torch.ops.load_library(str(path))
-    return torch.ops.gemlite_ptx
-
-
 class BoundWeights:
     """Keep one layer's prepared storage fixed while A, scales, alpha and C vary."""
 
     def __init__(self, plan, b, sb):
         self.plan, self.b, self.sb = plan, b, sb
-        self.native = None
-        if plan.native is not None:
-            self.binding = torch.classes.gemlite_ptx.Weights(plan.native, b, sb)
-            self.native = self.binding.key()
-            self.run = _torch_ops().gemm_bound.default
-            return
         if b.device != plan.device or sb.device != plan.device:
             raise ValueError("Weights must be on the plan's CUDA device")
         plan.packer.validate(b, sb, plan.n, plan.k)
@@ -181,8 +174,6 @@ class BoundWeights:
         weakref.finalize(self, plan.lib.glptx_unbind_weights, self.handle)
 
     def __call__(self, a, sa, alpha):
-        if self.native is not None:
-            return self.run(a, sa, alpha, self.native)
         plan = self.plan
         out = torch.empty((plan.m, plan.n), device=plan.device, dtype=plan.output_dtype)
         buffers = plan.buffers((a, self.b, sa, self.sb, alpha, out))
@@ -198,24 +189,36 @@ class _Dispatch:
     """Own the native manifest snapshot and all plans resolved from it."""
 
     def __init__(self, path, device):
-        self.native = None
+        self.quant = None
+        self.quant_lock = Lock()
         mode = _autotune or "none"
-        if _torch_ops() is not None:
-            self.native = torch.classes.gemlite_ptx.Dispatch(os.fsdecode(path), mode)
-        else:
-            lib = _driver()
-            self.handle = ct.c_void_p()
-            if lib.glptx_open_tuned(os.fsencode(path), None, mode.encode(), ct.byref(self.handle)):
-                raise RuntimeError(lib.glptx_error().decode())
-            weakref.finalize(self, lib.glptx_close, self.handle)
-            if lib.glptx_set_allocator(self.handle, _allocate_eviction, _release_eviction):
-                raise RuntimeError(lib.glptx_error().decode())
+        lib = _driver()
+        self.handle = ct.c_void_p()
+        if lib.glptx_open_tuned(os.fsencode(path), None, mode.encode(), ct.byref(self.handle)):
+            raise RuntimeError(lib.glptx_error().decode())
+        weakref.finalize(self, lib.glptx_close, self.handle)
+        if lib.glptx_set_allocator(self.handle, _allocate_eviction, _release_eviction):
+            raise RuntimeError(lib.glptx_error().decode())
+        self.has_quantizer = bool(lib.glptx_has_quantizer(self.handle))
+        self.can_fuse_alpha = bool(lib.glptx_can_fuse_alpha(self.handle))
         _dispatches.add(self)
 
+    def quant_handle(self):
+        if self.quant is None:
+            with self.quant_lock:
+                if self.quant is None:
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError("Warm up the PTX quantizer before CUDA graph capture")
+                    lib = _driver()
+                    handle = ct.c_void_p()
+                    if lib.glptx_load_quantizer(self.handle, ct.byref(handle)):
+                        raise RuntimeError(lib.glptx_error().decode())
+                    weakref.finalize(self, lib.glptx_release_quantizer, handle)
+                    self.quant = handle
+        return self.quant
+
     def set_autotune(self, mode):
-        if self.native is not None:
-            self.native.set_autotune(mode)
-        elif _driver().glptx_set_autotune(self.handle, mode.encode()):
+        if _driver().glptx_set_autotune(self.handle, mode.encode()):
             raise RuntimeError(_driver().glptx_error().decode())
 
 
@@ -237,28 +240,12 @@ class Plan:
             # Materialize a current context even when load() precedes tensor allocation.
             torch.empty(1, device=device)
             self._dispatch = _cached_dispatch(path, device)
-            self.native = None
-            self.quantizer = None
-            self.quantizer_gemm = None
-            self.native_activation = False
+            self.can_fuse_alpha = self._dispatch.can_fuse_alpha
             rows = 0 if m is None else m
-            if self._dispatch.native is not None:
-                self.binding = torch.classes.gemlite_ptx.Plan(self._dispatch.native, rows, n, k)
-                self.handle = self.binding.handle()
-                self.native = self.binding.key()
-                self.run = _torch_ops().gemm.default
-                if self._dispatch.native.has_quantizer():
-                    self.quantizer = _torch_ops().quantize.default
-                    if self._dispatch.native.can_fuse_alpha():
-                        self.quantizer_gemm = _torch_ops().quantize_for_gemm.default
-                    mode = os.getenv("GEMLITE_PTX_ACTIVATION", "native")
-                    if mode not in ("native", "triton"):
-                        raise ValueError("GEMLITE_PTX_ACTIVATION must be native or triton")
-                    self.native_activation = mode == "native"
-            else:
-                self.handle = self.lib.glptx_resolve(self._dispatch.handle, rows, n, k)
-                if not self.handle:
-                    raise RuntimeError(self.lib.glptx_error().decode())
+            self.handle = self.lib.glptx_resolve(self._dispatch.handle, rows, n, k)
+            if not self.handle:
+                raise RuntimeError(self.lib.glptx_error().decode())
+        self.bucket_m = self.lib.glptx_bucket_m(self.handle)
         self.operation = self.lib.glptx_plan_operation(self.handle).decode()
         fmt = self.lib.glptx_plan_format(self.handle).contents
         self.abi = fmt.abi.decode()
@@ -304,27 +291,55 @@ class Plan:
     def tuning_results(self):
         """Return measured misses for this dispatch. Exact hits do not create timing records."""
         d = self._dispatch
-        if d.native is not None:
-            return json.loads(d.native.tuning_results())
-        result = self.lib.glptx_tuning_results(d.handle, None)
+        result = self.lib.glptx_tuning_results(d.handle, d.quant)
         if result is None:
             raise RuntimeError(self.lib.glptx_error().decode())
         return json.loads(result)
 
+    def _quantize(self, x, meta, activation, weight=None):
+        """Allocate activation outputs in the frontend and submit through the CUDA driver ABI."""
+        if not self._dispatch.has_quantizer:
+            raise RuntimeError("No compatible PTX NVFP4 activation quantizer in this manifest")
+        if activation not in _ACTIVATION:
+            raise ValueError(f"Unsupported activation {activation!r}")
+        if (x.device != self.device or x.dtype not in (torch.float16, torch.bfloat16)
+                or x.ndim < 1 or not x.is_contiguous() or not self.m or not 0 < x.shape[-1] <= 2**31-1
+                or x.numel() != self.m*x.shape[-1]):
+            raise ValueError("Invalid NVFP4 activation input")
+        for tensor in (meta, weight):
+            if tensor is not None and (tensor.device != self.device or tensor.dtype != torch.float32 or tensor.numel() != 1):
+                raise ValueError("Expected an FP32 multiplier on the activation device")
+        with torch.cuda.device(self.device):
+            handle = self._dispatch.quant_handle()
+            stride = x.shape[-1]
+            mode = _ACTIVATION[activation] + 8 * (x.dtype == torch.float16)
+            out = x.new_empty((self.m, self.packed_k), dtype=torch.uint8)
+            rows = self.scale_row_multiple
+            scales = x.new_empty(((self.m + rows - 1) // rows * rows, self.scale_k), dtype=self.scale_dtype)
+            scratch = 0
+            if meta is None:
+                mode |= 16  # GLPTX_DYNAMIC_SCALE
+                fused = self.lib.glptx_quantize_can_fuse(
+                    handle, self.m, stride, self.k, mode, x.data_ptr(), out.data_ptr())
+                meta = x.new_empty((1 if fused else 2,), dtype=torch.float32)
+                if not fused:
+                    meta = meta[:1]
+                    scratch = meta.data_ptr() + meta.element_size()
+            stream = torch.cuda.current_stream(self.device)
+            _check_launch(self.lib.glptx_quantize_for_gemm(
+                handle, self.m, stride, self.k, mode, x.data_ptr(), out.data_ptr(), scales.data_ptr(),
+                meta.data_ptr(), scratch, weight.data_ptr() if weight is not None else 0, stream.cuda_stream))
+            return out, scales, meta
+
+
     def quantize(self, x, meta_scale=None, pre_activation="none"):
-        if self.quantizer is None:
-            raise RuntimeError("This plan has no native NVFP4 activation quantizer")
-        if pre_activation not in _ACTIVATION:
-            raise ValueError(f"Unsupported activation {pre_activation!r}")
-        return self.quantizer(x, meta_scale, self.native, _ACTIVATION[pre_activation])
+        return self._quantize(x, meta_scale, pre_activation)
 
     def quantize_for_gemm(self, x, weight_multiplier, pre_activation="none"):
-        """Dynamic NVFP4. Return packed A, scales, and final GEMM alpha."""
-        if self.quantizer_gemm is None:
+        """Return packed A, scales and the final GEMM alpha for dynamic NVFP4."""
+        if not self.can_fuse_alpha:
             raise RuntimeError("The activation profile does not support fused GEMM alpha")
-        if pre_activation not in _ACTIVATION:
-            raise ValueError(f"Unsupported activation {pre_activation!r}")
-        return self.quantizer_gemm(x, weight_multiplier, self.native, _ACTIVATION[pre_activation])
+        return self._quantize(x, None, pre_activation, weight_multiplier)
 
     def bind_weights(self, b, sb):
         """Bind the final packed weights once. The returned callable takes A, A scales and alpha."""
@@ -337,8 +352,6 @@ class Plan:
 
     def __call__(self, a, b, sa, sb, alpha):
         """Launch with weights already in the layout selected by this plan."""
-        if self.native is not None:
-            return self.run(a, b, sa, sb, alpha, self.native)
         out = torch.empty((self.m, self.n), device=self.device, dtype=self.output_dtype)
         buffers = self.buffers((a, b, sa, sb, alpha, out))
         stream = torch.cuda.current_stream(self.device)
@@ -346,15 +359,10 @@ class Plan:
         return out
 
 
-# CUDA graphs contain raw function handles. Keep their modules live across
-# changes of backend and avoid any module load during replay.
-_timed_plan = lru_cache(maxsize=None)(Plan)
-_offline_plan = lru_cache(maxsize=None)(Plan)
-
-
-def _cached_plan(path, m, n, k, device):
-    cache = _offline_plan if _autotune is None else _timed_plan
-    return cache(path, m, n, k, device)
+# Native dispatches own the plans and keep graph modules alive. Only the
+# Python lookup cache is cleared when a new policy is requested.
+_cached_plan = lru_cache(maxsize=None)(Plan)
+set_autotune(os.getenv("GEMLITE_PTX_AUTOTUNE", "fast"))
 
 
 def _load_packer(path, n, k, device):

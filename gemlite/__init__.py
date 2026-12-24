@@ -7,6 +7,8 @@ from .core import (
     GemLiteLinear,
     DType,
     GEMLITE_ACC_DTYPE,
+    set_backend,
+    get_backend,
     set_autotune_setting,
     set_packing_bitwidth,
     set_acc_dtype,

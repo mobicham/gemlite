@@ -53,6 +53,8 @@ Extensive performance results across different bitwidths, batch sizes, and devic
 
 ## Installation
 
+Use your preferred PyTorch environment. Linux wheels include the PTX driver library for both GemLite and vLLM. A source install builds it with Make and a C++17 compiler. The build uses the CUDA driver link library and obtains CUDA and JSON headers through pip.
+
 ### Latest (Recommended)
 
 ```bash
@@ -202,6 +204,12 @@ The dynamic MX/NV `from_linear` helpers pad weights at conversion time and
 keep the original input width. Prepacked weights must already be aligned.
 Omit `meta_scale` to compute the NVFP4 multiplier from the activated values. These are low-level quantization functions. The caller chooses whether
 to fuse the activation.
+
+### Native PTX backend (experimental)
+
+GemLite bundles [SM120 NVFP4 kernels and manifests](gemlite/ptx/README.md) for RTX PRO 6000 Blackwell Server Edition measured on Linux driver 580.95.05. The driver version is informational. Linux wheels include the driver library. Source installs build it automatically. The GemLite frontend uses it for NVFP4 activation quantization and GEMM. Call `gemlite.set_backend("ptx")` before creating or packing the layers. PTX layers own their packed weights and scales. Switching to a different layout requires repacking from the original weights or loading a matching checkpoint. Triton remains the default. The standalone CUDA Driver API benchmark runs the same GEMM with prequantized inputs.
+
+PTX measures GPU latency on the first use of an uncached shape. Choose `gemlite.set_autotune("fast")` (default), `"max"` or `None` after selecting the PTX backend. Warm up shapes before CUDA graph capture. See [PTX autotuning](gemlite/ptx/README.md#autotuning) for exact cache keys and timing reports.
 
 ### Config Caching
 

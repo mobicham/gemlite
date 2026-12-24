@@ -86,6 +86,8 @@ logger = logging.getLogger(__name__)
 
 
 _VLLM_ENV_DEFAULTS = {
+    "GEMLITE_BACKEND": "triton",
+    "GEMLITE_PTX_MANIFEST": "",
     "VLLM_GEMLITE_ENABLE": "0",
     "VLLM_GEMLITE_FUSE_ACT_QUANT": "1",
     "VLLM_GEMLITE_ENABLE_LIST": "",
@@ -503,16 +505,21 @@ def _maybe_install_activation_fusion():
 
 def enable_gemlite(names: Optional[Iterable[str]] = None) -> None:
     """Swap vLLM's quant-config registry so requested types load through
-    gemlite. `names=None` enables every type in `SUPPORTED`."""
+    gemlite. With `names=None` enable all schemes supported by the backend."""
     global _PATCHED, _ENABLED, _OVERRIDES
     import vllm.model_executor.layers.quantization as _vq
 
-    requested = {_ALIASES.get(n, n)
-                 for n in (set(names) if names is not None else SUPPORTED)}
+    from gemlite import get_backend
+    # A mixed checkpoint can also contain MXFP8 or other vLLM-native layers.
+    # Only claim schemes for which this backend implements the full linear.
+    available = {"A4W4_NVFP_DYNAMIC"} if get_backend() == "ptx" else SUPPORTED
+    requested = {_ALIASES.get(n, n) for n in (names if names is not None else available)}
     unknown = requested - SUPPORTED
     if unknown:
         raise ValueError(f"Unknown gemlite quant names: {sorted(unknown)}. "
                          f"Supported: {sorted(SUPPORTED)}")
+    if requested - available:
+        raise ValueError(f"Unsupported {get_backend()} schemes: {sorted(requested - available)}")
     _ENABLED = requested
 
     load_cache()
@@ -594,6 +601,10 @@ def patch_vllm() -> None:
     global _APPLIED
     if _APPLIED:
         return
+    if os.getenv("VLLM_GEMLITE_ENABLE", "0") != "0" or os.getenv("VLLM_GEMLITE_ONTHEFLY_QUANT"):
+        if "GEMLITE_BACKEND" in os.environ:
+            from gemlite import set_backend
+            set_backend(os.environ["GEMLITE_BACKEND"])
     _APPLIED = True
 
     skip_env = os.environ.get("VLLM_GEMLITE_SKIP_MODULES")
@@ -604,6 +615,8 @@ def patch_vllm() -> None:
         try:
             enable_gemlite(_split_csv(names_env) if names_env else None)
         except Exception as e:
+            if os.environ.get("GEMLITE_BACKEND") == "ptx":
+                raise
             logger.warning("enable_gemlite failed: %s", e)
 
     mode = os.environ.get("VLLM_GEMLITE_ONTHEFLY_QUANT")
@@ -628,6 +641,8 @@ def register() -> None:
         from . import onthefly  # noqa: F401  (registers gemlite_onthefly)
         patch_vllm()
     except Exception as e:
+        if "GEMLITE_BACKEND" in os.environ:
+            raise
         logger.warning("gemlite plugin register() failed: %s", e)
 
 
@@ -639,4 +654,6 @@ if os.environ.get("VLLM_GEMLITE_ENABLE", "0") != "0" or os.environ.get(
     try:
         patch_vllm()
     except Exception as _e:
+        if "GEMLITE_BACKEND" in os.environ:
+            raise
         logger.warning("gemlite backend import-time autopatch failed: %s", _e)

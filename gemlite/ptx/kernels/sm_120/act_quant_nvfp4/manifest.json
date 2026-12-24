@@ -1,5 +1,7 @@
 {
   "schema": 1,
+  "split_at_l2": true,
+  "buckets": [1, 8, 16, 32, 64, 128, 256, 512, 1024, 1536, 2048],
   "kernel_type": "activation_quant",
   "default_operation": "fp16_bf16_to_nvfp4",
   "dispatch_profiles": [

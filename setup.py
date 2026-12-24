@@ -1,4 +1,37 @@
-from setuptools import setup, find_packages
+import os
+from importlib.metadata import distribution
+from pathlib import Path
+import subprocess
+import sys
+
+from setuptools import Extension, find_packages, setup
+from setuptools.command.bdist_wheel import bdist_wheel
+from setuptools.command.build_ext import build_ext
+
+
+class BuildPTX(build_ext):
+    """Use the standalone Makefile for wheel and editable builds."""
+
+    def get_ext_filename(self, fullname):
+        return os.path.join(*fullname.split(".")) + ".so"
+
+    def build_extension(self, ext):
+        output = Path(self.get_ext_fullpath(ext.name)).resolve()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        if not env.get("CUDA_HOME"):
+            env["CUDA_HOME"] = str(distribution("nvidia-cuda-runtime").locate_file("nvidia/cu13"))
+        if not env.get("JSON_INCLUDE"):
+            env["JSON_INCLUDE"] = str(distribution("nlohmann-json").locate_file("nlohmann_json/include"))
+        subprocess.run(["make", "-C", "gemlite/ptx", "all", f"LIB={output}"], env=env, check=True)
+
+
+class DriverWheel(bdist_wheel):
+    def get_tag(self):
+        # ctypes loads a C ABI library with no CPython or PyTorch symbols.
+        return "py3", "none", super().get_tag()[2]
+
+
 setup(
     name='gemlite',
     version="0.7.0",
@@ -6,11 +39,21 @@ setup(
     author="Dr. Hicham Badri",
     author_email="hicham@mobiuslabs.com",
     license="Apache 2",
+    ext_modules=[
+        Extension("gemlite.ptx.libgemlite_ptx", ["gemlite/ptx/gemlite_ptx.cpp"])
+    ] if sys.platform == "linux" else [],
+    cmdclass={"build_ext": BuildPTX, "bdist_wheel": DriverWheel},
     packages=find_packages(include=["gemlite", "gemlite.*"]),
     package_data={
-        "gemlite": ["gemlite/*.py", "configs/*.json"],
+        "gemlite": ["configs/*.json"],
+        "gemlite.ptx": [
+            "Makefile", "exports.map", "*.cpp", "*.h", "README.md",
+            "kernels/*/README.md", "kernels/*/*/README.md",
+            "kernels/*/*/manifest.json", "kernels/*/*/*.ptx",
+        ],
+        "gemlite.ptx.helper": ["*.cpp", "shapes.json"],
     },
-    include_package_data=True,
+    include_package_data=False,
     install_requires=["numpy", "tqdm", "triton>=3.6.0"],
     entry_points={
         "vllm.general_plugins": [
@@ -18,5 +61,3 @@ setup(
         ],
     },
 )
-
-# python3 setup.py install

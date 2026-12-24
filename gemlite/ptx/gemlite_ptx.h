@@ -41,8 +41,9 @@ GLPTX_API int glptx_open_operation(const char* path, const char* operation, glpt
 // Null mode reads GEMLITE_PTX_AUTOTUNE once at open (fast by default).
 // Run uncached GEMMs before graph capture. Pass "none" for manifest routing.
 GLPTX_API int glptx_open_tuned(const char* path, const char* operation, const char* mode, glptx_dispatch** out);
-// Pending timed plans use the policy at their first launch. Changing the
-// policy preserves measured winners and already materialized bindings.
+// Set the mode before resolving a plan. Changing it affects subsequent
+// resolutions and quantizer calls. Existing GEMM plans and bindings stay
+// fixed. Resolve again and warm up before capturing a different winner.
 GLPTX_API int glptx_set_autotune(glptx_dispatch* dispatch, const char* mode);
 // Optional stream-aware allocator for the temporary L2 eviction buffer.
 // Install before resolving plans or loading a quantizer. Keep callbacks live
@@ -92,7 +93,8 @@ GLPTX_API CUresult glptx_quantize_for_gemm(const glptx_quant* q, int m, int stri
                                           CUdeviceptr meta, CUdeviceptr scratch, CUdeviceptr weight,
                                           CUstream stream);
 
-// One-shot calls return owned plans. Release each with glptx_release.
+// One-shot calls return independent plans. Release each with glptx_release.
+// Keep a dispatch open with glptx_open to reuse measurements across resolves.
 // Use a current CUDA context. Load a trusted manifest.json or one aligned PTX.
 // Loading uses the dispatch policy, validates the ABI and JITs once per live module.
 // Setup calls return zero on success. glptx_error() is thread-local.
@@ -105,6 +107,8 @@ GLPTX_API const char* glptx_error(void);
 // Empty until the first real GEMM for an untuned shape. No input or output
 // pointers are retained by a plan after measuring the candidates.
 GLPTX_API const char* glptx_id(const glptx_plan* plan);
+// M used for lookup only. All operands and launch geometry use the requested M.
+GLPTX_API int glptx_bucket_m(const glptx_plan* plan);
 GLPTX_API void glptx_release(glptx_plan* plan);
 
 // Query once when loading a plan. W64 kernels require a one-time rearrangement
@@ -115,6 +119,8 @@ GLPTX_API void glptx_release(glptx_plan* plan);
 GLPTX_API int glptx_requires_pack(const glptx_plan* plan);
 GLPTX_API CUresult glptx_pack_weights(const glptx_plan* plan, CUdeviceptr b, CUdeviceptr sb, CUdeviceptr w64,
                            CUdeviceptr scales, CUstream stream);
+// Both binding APIs require a winner. If glptx_id is empty, run
+// glptx_gemm_prepared once with real buffers outside CUDA graph capture.
 GLPTX_API int glptx_bind_prepared(const glptx_plan* plan, const glptx_buffers* buffers, glptx_call** call);
 GLPTX_API CUresult glptx_gemm_prepared(const glptx_plan* plan, const glptx_buffers* buffers, CUstream stream);
 

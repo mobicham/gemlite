@@ -13,6 +13,7 @@ from functools import partial
     
 from .dtypes import *
 from .triton_kernels import *
+from .triton_kernels.config import set_autotune as _set_triton_autotune
 from .triton_kernels.utils import gpu_supports_float16_acc, IS_HIP
 from .triton_kernels import utils
 
@@ -67,6 +68,44 @@ GEMLITE_MATMUL_TYPES         = [kernel.matmul_type for kernel in GEMLITE_TRITON_
 GEMLITE_MATMUL_TYPES_MAPPING = {GEMLITE_MATMUL_TYPES[i]: i for i in range(len(GEMLITE_MATMUL_TYPES))}
 GEMLITE_TRITON_CONFIG_CACHE  = {} #Global config cache for all the kernels
 _GROUP_SIZE_WARNED           = False
+_PTX_SOURCE = None
+
+
+def set_backend(backend: str, *, manifest=None) -> None:
+    """Select before packing layers, warmup and capture. PTX uses the bundled SM120 manifest by default."""
+    global _PTX_SOURCE
+    if backend == "triton":
+        if manifest is not None:
+            raise ValueError("manifest is only valid with the PTX backend")
+        _PTX_SOURCE = None
+    elif backend == "ptx":
+        from .ptx import configure
+        _PTX_SOURCE = configure(manifest)
+    else:
+        raise ValueError(f"Unknown GemLite backend {backend!r}, expected 'triton' or 'ptx'")
+
+
+def set_autotune(config, **kwargs):
+    """Use one policy for dense and activation kernels in the PTX backend."""
+    if config is None or isinstance(config, (bool, str)):
+        from . import ptx
+        mode = config.lower() if isinstance(config, str) else ("max" if config else None)
+        if mode in ("off", "none", "default"):
+            mode = None
+        ptx.set_autotune(mode)
+        if get_backend() == "ptx":
+            return
+        if mode is None:
+            config = False
+    elif get_backend() == "ptx":
+        raise ValueError("PTX uses one autotune mode for all operations")
+    _set_triton_autotune(config, **kwargs)
+
+
+def get_backend() -> str:
+    return "triton" if _PTX_SOURCE is None else "ptx"
+
+
 GEMLITE_USE_TMA              = False # Set to False for faster MXFP8 on sm_120
 GEMLITE_ENABLE_PTX_FP4_PACK  = False # Set to True for hardware e2m1x2 FP4 packing (requires CUDA 13.0+ ptxas)
 GEMLITE_TRANSPOSED_DOT_SCALED = True
@@ -240,9 +279,16 @@ def forward_functional(
     pre_activation: str = "none",
 ) -> Tensor:
     
-    data_contiguous = bool(meta_args[-1])
+    # The original 12 fields describe Triton weights. PTX stores its layout
+    # ID and physical N,K separately from the shape of the tiled storage.
+    if len(meta_args) not in (12, 15):
+        raise ValueError("Invalid GemLite weight metadata")
+    is_ptx = len(meta_args) == 15
+    if is_ptx != (_PTX_SOURCE is not None):
+        raise ValueError("Backend and weight layout differ. Select the backend before packing or reload matching weights")
+    data_contiguous = bool(meta_args[11])
     W_nbits = meta_args[1]
-    out_features = tensor_args[0].shape[1]
+    out_features = meta_args[13] if is_ptx else tensor_args[0].shape[1]
 
     #Get type_id for autotune: use same autotune for float16/bfloat16
     input_dtype = meta_args[5]
@@ -272,12 +318,32 @@ def forward_functional(
     # In particular, the up projection starts at width, before any padding.
     output_width = None
     if pre_activation != "none" or (meta_args[0] and width % GemLiteLinearTriton.MIN_SIZE):
-        packed_k = tensor_args[0].shape[0] * meta_args[4]
+        packed_k = meta_args[14] if is_ptx else tensor_args[0].shape[0] * meta_args[4]
         if packed_k != width:
             if not (scaled_activations and is_mx_dtype(input_dtype)
                     and 0 < packed_k - width < GemLiteLinearTriton.MIN_SIZE):
                 raise ValueError("Activation output width does not match packed weight width")
             output_width = packed_k
+
+    ptx_plan = None
+    if _PTX_SOURCE is not None:
+        if not (scaled_activations and input_dtype == DType.NVFP4.value and
+                meta_args[6:8] == [DType.BF16.value, DType.FP32.value] and meta_args[9] == 4 and
+                matmul_type in (-1, GEMLITE_MATMUL_TYPES_MAPPING["GEMM"])):
+            raise ValueError("PTX requires a dense NVFP4 GEMM with BF16 output and FP32 accumulation")
+        from .ptx import _cached_plan
+        packed_width = meta_args[14]
+        if packed_width != (output_width if output_width is not None else width):
+            raise ValueError("PTX activation and packed weight widths differ")
+        # set_backend resolved the path and x supplies a concrete CUDA device.
+        if not x.is_cuda or not all(0 < dim < 2**31 for dim in (batch_size, out_features, packed_width)):
+            raise ValueError("Expected CUDA input and positive int32 PTX dimensions")
+        ptx_plan = _cached_plan(_PTX_SOURCE, batch_size, out_features, packed_width, x.device)
+        if (ptx_plan.weight_metadata != meta_args[1:3] or
+                ptx_plan.weight_elements_per_byte != meta_args[4]):
+            raise ValueError("PTX weight format does not match the selected operation")
+        if ptx_plan.packer.id != meta_args[12]:
+            raise ValueError("PTX kernel and packed layer weight layouts differ. Repack for this manifest")
 
     #Dynamic activation quantization
     scales_x = None
@@ -303,18 +369,22 @@ def forward_functional(
             x, scales_x = scale_activations_mxfp4(x, pre_activation=pre_activation)
 
         elif input_dtype == DType.NVFP4 and channel_scale_mode == 4:
-            if len(tensor_args) > 4:
-                # Calibrated layers supply the quantizer scale and final GEMM alpha.
+            calibrated = len(tensor_args) > 4
+            if calibrated:
                 input_meta_scale, meta_scale = tensor_args[4:]
-                x, scales_x, _ = scale_activations_nvfp4(
-                    x, meta_scale=input_meta_scale, pre_activation=pre_activation, output_width=output_width)
             else:
-                # Fast mode can be toggled after loading the layer.
-                static = GEMLITE_NVFP4_META_SCALES[x.device.index] if GEMLITE_FAST_NVFP4 else None
+                input_meta_scale = GEMLITE_NVFP4_META_SCALES[x.device.index] if GEMLITE_FAST_NVFP4 else None
+            fuse_alpha = (ptx_plan is not None and not calibrated and input_meta_scale is None
+                          and ptx_plan.can_fuse_alpha)
+            if fuse_alpha:
+                x, scales_x, meta_scale = ptx_plan.quantize_for_gemm(x, tensor_args[3], pre_activation)
+            elif ptx_plan is not None:
+                x, scales_x, meta_scale_a = ptx_plan.quantize(x, input_meta_scale, pre_activation)
+            else:
                 x, scales_x, meta_scale_a = scale_activations_nvfp4(
-                    x, meta_scale=static, pre_activation=pre_activation, output_width=output_width)
+                    x, meta_scale=input_meta_scale, pre_activation=pre_activation, output_width=output_width)
+            if not calibrated and not fuse_alpha:
                 meta_scale = 1.0 / (tensor_args[3] * meta_scale_a)
-
     # For weight-only NVFP4 (group_size=16): pass stored meta_scale to the kernel
     if not scaled_activations and meta_args[2] == 16:
         meta_scale = tensor_args[3]
@@ -324,17 +394,20 @@ def forward_functional(
     group_size          = meta_args[2]
     elements_per_sample = meta_args[4]
 
-    if(matmul_type >= 0):
-        matmul_type_str = GEMLITE_MATMUL_TYPES[matmul_type]
+    if ptx_plan is not None:
+        out = ptx_plan(x, tensor_args[0], scales_x, tensor_args[1], meta_scale).view(out_shape)
     else:
-        matmul_type_str = get_matmul_type(
-            x.shape[0], W_nbits, is_mx_dtype(input_dtype), group_size, elements_per_sample
-        )
+        if matmul_type >= 0:
+            matmul_type_str = GEMLITE_MATMUL_TYPES[matmul_type]
+        else:
+            matmul_type_str = get_matmul_type(
+                x.shape[0], W_nbits, is_mx_dtype(input_dtype), group_size, elements_per_sample
+            )
 
-    out = GEMLITE_TRITON_MAPPING[matmul_type_str].forward(
-        x, *tensor_args[:3], scales_x, *meta_args[1:-1], data_contiguous, type_id,
-        meta_scale=meta_scale,
-    ).view(out_shape)
+        out = GEMLITE_TRITON_MAPPING[matmul_type_str].forward(
+            x, *tensor_args[:3], scales_x, *meta_args[1:-1], data_contiguous, type_id,
+            meta_scale=meta_scale,
+        ).view(out_shape)
 
     if bias is not None:
         out += bias
@@ -350,7 +423,7 @@ def forward_functional_fake(
     matmul_type: int = -1,
     pre_activation: str = "none",
 ) -> Tensor:
-    out_features = tensor_args[0].shape[1]
+    out_features = meta_args[13] if len(meta_args) == 15 else tensor_args[0].shape[1]
     return torch.empty(x.shape[:-1] + (out_features,), device=x.device, dtype=x.dtype)
 
 #######################################################################################################################
@@ -449,6 +522,8 @@ class GemLiteLinearTriton(torch.nn.Module):
             self.scaled_activations = scaled_activations
 
         #Default forward
+        # Empty for Triton, (layout ID, N, packed K) for PTX.
+        self._ptx_meta = ()
         self.pre_activation = "none"
         self.forward = self.forward_auto_no_warmup
 
@@ -475,6 +550,7 @@ class GemLiteLinearTriton(torch.nn.Module):
     _PACK_MUTATED_NAMES = ("W_q", "scales", "zeros", "bias")
 
     def _clear_pack_slots(self):
+        self._ptx_meta = ()
         for name in self._PACK_MUTATED_NAMES:
             self._clear_slot(name)
 
@@ -536,8 +612,15 @@ class GemLiteLinearTriton(torch.nn.Module):
                 f"Got keys: {sorted(sd.keys())}"
             )
 
-        metadata_list = [v.item() for v in metadata]
-        orig_shape_t  = tuple(v.item() for v in orig_shape)
+        metadata_list = metadata.tolist()
+        orig_shape_t = tuple(orig_shape.tolist())
+        if len(metadata_list) not in (12, 15):
+            raise ValueError("Invalid GemLite checkpoint metadata")
+        ptx_meta = tuple(metadata_list[12:])
+        if ptx_meta:
+            from .ptx.packing import validate_checkpoint
+            validate_checkpoint(ptx_meta, W_q, scales, *orig_shape_t)
+        self._ptx_meta = ptx_meta
 
         (self.scaled_activations,
         self.W_nbits,
@@ -550,7 +633,7 @@ class GemLiteLinearTriton(torch.nn.Module):
         self.meta_dtype,
         self.channel_scale_mode,
         self.W_group_mode,
-        self.data_contiguous) = metadata_list
+        self.data_contiguous) = metadata_list[:12]
 
         self.input_dtype  = DType(self.input_dtype)
         self.output_dtype = DType(self.output_dtype)
@@ -564,12 +647,13 @@ class GemLiteLinearTriton(torch.nn.Module):
             meta_scale_val = 0.05 if self.input_dtype == DType.NVFP4 else 0.0
 
         self.out_features, self.in_features = orig_shape_t
+        self.device = W_q.device
         self.compute_dtype = DTYPE_TO_TORCH[self.input_dtype.value]
         self.scaled_activations = bool(self.scaled_activations)
         self.data_contiguous = bool(self.data_contiguous)
 
         # Convert 2D MX scales to 5D TMA layout if needed
-        if is_mx_dtype(self.input_dtype) and scales is not None and scales.ndim == 2:
+        if not self._ptx_meta and is_mx_dtype(self.input_dtype) and scales is not None and scales.ndim == 2:
             s_2d = scales.contiguous()  # [N, K_S]
             N_dim, K_S = s_2d.shape[0], s_2d.shape[1]
             if GEMLITE_USE_TMA and self.elements_per_sample > 1 and N_dim % 128 == 0 and K_S % 4 == 0:
@@ -657,7 +741,29 @@ class GemLiteLinearTriton(torch.nn.Module):
         packing_bitwidth: Union[int, None] = None,
         packed: bool = False,
     ):
+        """Select the physical weight layout once, before the first forward."""
+        if get_backend() == "ptx":
+            return self.pack_ptx(W_q, scales, zeros, bias, packed=packed)
+        return self.pack_triton(W_q, scales, zeros, bias, fma_mode, contiguous, packing_bitwidth, packed)
 
+    def pack_ptx(self, W_q, scales, zeros, bias=None, *, packed=False):
+        """The manifest determines PTX storage, independently of Triton packing options."""
+        from .ptx.packing import pack_layer
+        if _PTX_SOURCE is None:
+            raise ValueError("Select the PTX backend before packing PTX weights")
+        return pack_layer(self, _PTX_SOURCE, W_q, scales, zeros, bias, packed=packed)
+
+    def pack_triton(
+        self,
+        W_q: Tensor,
+        scales: Tensor,
+        zeros: Union[Tensor, int, float],
+        bias: Union[Tensor, None] = None,
+        fma_mode: bool = True,
+        contiguous: Union[int, None] = None,
+        packing_bitwidth: Union[int, None] = None,
+        packed: bool = False,
+    ):
         # Drop slots that pack() reassigns mid-body so intermediate writes
         # (e.g. self.zeros = int(zeros), self.bias = tensor) aren't rejected
         # by nn.Module's typed setattr. Re-registered at the end of pack().
@@ -856,15 +962,15 @@ class GemLiteLinearTriton(torch.nn.Module):
         elif(self.input_dtype in FP8_INT8_DTYPES):
             self.meta_dtype = self.acc_dtype
 
-        # Register schema entries as Parameters (slots were demoted at the top
-        # of pack()). Plain Python values were assigned above; now formalize.
-        _W_q, _scales, _zeros = self.W_q, self.scales, self.zeros
-        _bias = self.bias
-        self._promote_to_parameter("W_q",    _W_q)
-        self._promote_to_parameter("scales", _scales)
-        self._promote_to_parameter("zeros",  _zeros)
-        if _bias is not None:
-            self._promote_to_parameter("bias", _bias)
+        return self._register_packed_state(self.W_q, self.scales, self.zeros, self.bias)
+
+    def _register_packed_state(self, weights, scales, zeros, bias):
+        """Register the backend's final tensors without cloning their storage."""
+        self._promote_to_parameter("W_q", weights)
+        self._promote_to_parameter("scales", scales)
+        self._promote_to_parameter("zeros", zeros)
+        if bias is not None:
+            self._promote_to_parameter("bias", bias)
         else:
             self._register_none_param("bias")
 
@@ -915,6 +1021,7 @@ class GemLiteLinearTriton(torch.nn.Module):
                 self.channel_scale_mode,
                 self.W_group_mode,
                 int(self.data_contiguous),
+                *self._ptx_meta,
                 ]
 
     # #Main manual call

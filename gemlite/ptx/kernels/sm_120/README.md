@@ -63,7 +63,7 @@ Each warp pipelines four stages of W64 weights and activations and accumulates n
 | [gemm_splitk_16x32x128.ptx](a4w4_dense_nvfp4/gemm_splitk_16x32x128.ptx) | 16 | 3072 | 768–33280 |
 | [gemm_splitk_16x32x128.ptx](a4w4_dense_nvfp4/gemm_splitk_16x32x128.ptx) | 24 or 32 | 2048 | 768–33280 |
 
-These limits apply with autotuning off. They are inclusive and specific to the bundled RTX PRO 6000 NVFP4 profile. Other shapes continue through the existing rankings. For example, the Glimmer QKV projection at K=6656 and N=4608 uses split-K for M=4 and 8. The wider Glimmer gate/up and down projections stay on their previous routes.
+These limits apply with autotuning off. They are inclusive and specific to the bundled RTX PRO 6000 NVFP4 profile. Other shapes continue through the offline rankings or calibrated estimates. For example, the Glimmer QKV projection at K=6656 and N=4608 uses split-K for M=4 and 8. The wider Glimmer gate/up and down projections stay on their previous routes.
 
 ## Small tiles with ordinary asynchronous copies
 
@@ -109,27 +109,15 @@ The producer waits for the free-stage barrier and executes the async proxy fence
 
 [manifest.json](a4w4_dense_nvfp4/manifest.json) ranks compatible files offline by GPU, M interval and power-of-two buckets for N and K. Exact `MxKxN` winners in `autotuned_shapes` take precedence in all modes. The default measures compatible PTX files on a miss. The `validated_shapes` audit lists do not select winners. See [autotuning](../../README.md#autotuning) for the shared timing policy.
 
-With `set_autotune(None)`, the loader consults range rules, ranking and finally `tile_knn_v2` for unranked shapes. The following table describes this offline policy.
+With `set_autotune(None)`, the loader uses exact winners first. On a miss it checks range rules, nearby rankings through M=128, then the calibrated estimate. The SM120 profile allows persistent kernels on small grids. Examples from the Glimmer TP1 MLP follow. All of these are exact manifest entries.
 
-These are the first choices for the Glimmer TP1 MLP on an RTX PRO 6000 Blackwell Server Edition with driver 580.95.05. The M ranges are inclusive. See the [loader guide](../../README.md) for supported dimensions, packing and binding.
+| M | Gate/up, K=6656 and N=39936 |
+|---:|---|
+| 128 | `gemm_128x128x128_v1` |
+| 160, 192, 256, 257 | `gemm_128x256x128_v2` |
+| 320, 384 | `gemm_128x128x128_v2` |
 
-| M | Gate/up, K=6656 and N=39936 | Down, K=19968 and N=6656 |
-|---:|---|---|
-| 1 | `gemm_8x32x128` | `gemv_1x16x128_v1` |
-| 2 | `gemm_8x32x128` | `gemv_2x32x128` |
-| 3–8 | `gemm_8x32x128` | `gemm_8x32x128` |
-| 9–16 | `gemm_16x32x128` | `gemm_8x32x128` |
-| 17–32 | `gemm_64x128x128` | `gemm_16x32x128` |
-| 33–48 | `gemm_64x128x128` | `gemm_16x64x128` |
-| 49–64 | `gemm_64x128x128` | `gemm_32x64x128` |
-| 65–96 | `gemm_128x128x128_v1` | `gemm_32x64x128` |
-| 97–128 | `gemm_128x128x128_v1` | `gemm_128x128x128_v2` |
-| 129–320 | `gemm_128x256x128_v1` | `gemm_128x128x128_v2` |
-| 321–640 | `gemm_128x128x128_v2` | `gemm_128x128x128_v2` |
-| 641–4096 | `gemm_128x256x128_v2` | `gemm_128x128x128_v2` |
-| 4097+ | `gemm_128x256x128_v2` | `gemm_128x256x128_v3` |
-
-Other projection shapes have their own rankings. For example, K=6656 and N=4608 selects `gemm_32x32x128` at M=33–64.
+A common grid size does not guarantee the same timing for partial M tiles. See the [loader guide](../../README.md) for measurement, packing and binding details.
 
 ## Where another algorithm could help
 

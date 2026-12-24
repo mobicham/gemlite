@@ -101,6 +101,8 @@ void run(const char* path, int m, int n, int k) {
                                     stream));
         }
         buffers[i] = bufs;
+        if (i == 0 && !*glptx_id(plan))
+            cuda(glptx_gemm_prepared(plan, &bufs, stream));
         if (glptx_bind_weights(plan, bufs.b, bufs.b_scales, &weights[i]) ||
             glptx_bind_prepared(plan, &bufs, &calls[i]))
             throw std::runtime_error(glptx_error());

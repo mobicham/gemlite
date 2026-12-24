@@ -19,7 +19,6 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -130,7 +129,7 @@ struct Manifest {
         require(data.at("schema") == 1, "Unknown manifest schema");
     }
 
-    // Called under the offline routing lock. The large timing corpus is
+    // Called under the dispatch lock. The large timing corpus is
     // decoded only for a true miss and kept in numeric form thereafter.
     const Samples& load_calibration(int sms) {
         if (loaded) return samples;
@@ -468,12 +467,12 @@ const json& select_packer(const json& manifest, const std::string& gpu,
     return *result;
 }
 
-const json& select_variant(Manifest& source, const json* profile, int sms,
-                           const std::string& name, int m, int n, int k) {
+const json* select_variant(Manifest& source, const json* profile, int sms,
+                           const std::string& name, int m, int n, int k, bool required) {
     const auto& manifest = source.data;
     if (profile && profile->contains("rules")) {
         if (const auto* v = dispatch_rule(manifest, *profile, m, n, k))
-            return *v;
+            return v;
     }
     const json key = {bucket(m), bucket(n), bucket(k)};
     const json nk = {bucket(n), bucket(k)};
@@ -496,22 +495,40 @@ const json& select_variant(Manifest& source, const json* profile, int sms,
         }
     }
     const json* selected = nullptr;
-    if (ranking) {
+    // A power-of-two bucket can span nearly a factor of two. A calibrated
+    // profile can prefer its estimator outside the ranking's neighborhood.
+    // Retain the rank if the estimate has no compatible candidate.
+    const bool use_fallback = manifest.contains("fallback") &&
+        (required || manifest.at("fallback").value("sm_count", sms) == sms);
+    if (ranking && profile && profile->contains("max_reference_ratio") &&
+            ranking->contains("reference_nk") && use_fallback) {
+        const auto ref = ranking->at("reference_nk").get<std::array<int, 2>>();
+        const double limit = profile->at("max_reference_ratio");
+        require(ref[0] > 0 && ref[1] > 0 && std::isfinite(limit) && limit >= 1,
+                "Invalid ranking reference or distance limit");
+        if (std::max(log_gap(n, ref[0]), log_gap(k, ref[1])) > std::log2(limit))
+            selected = fallback_variant(source, name, sms, m, n, k);
+    }
+    if (ranking && !selected) {
         for (const auto& file : ranking->at("fastest_first")) {
             selected = candidate(manifest, file, m, n, k);
             if (selected)
                 break;
         }
     }
-    if (!selected && manifest.contains("fallback")) {
+    if (!selected && use_fallback) {
         selected = fallback_variant(source, name, sms, m, n, k);
     }
-    if (!selected) {
+    if (!selected && required) {
+        const auto& variants = manifest.at("variants");
+        if (!variants.empty() && std::none_of(variants.begin(), variants.end(), [&](const json& v) {
+                return accepts_layout(manifest, v) && supports(v, m, n, k);
+            })) throw std::runtime_error("No compatible full tile in manifest");
         require(ranking, "No offline ranking or compatible fallback for " + std::string(name) +
                              " MNK bucket " + key.dump());
         throw std::runtime_error("No compatible full tile in manifest");
     }
-    return *selected;
+    return selected;
 }
 
 void check_dimensions(const glptx_format& f, int m, int n, int k) {
@@ -523,6 +540,16 @@ void check_dimensions(const glptx_format& f, int m, int n, int k) {
 struct ShapeDense {
     int m, n, k;
 
+    std::string str() const {
+        return std::to_string(m) + "x" + std::to_string(k) + "x" + std::to_string(n);
+    }
+    size_t hash() const {
+        const uint64_t mn = (uint64_t(uint32_t(m)) << 32) | uint32_t(n);
+        uint64_t h = mn * 0x9e3779b185ebca87ULL + uint64_t(k) * 0xc2b2ae3d27d4eb4fULL;
+        h ^= h >> 32;
+        return (h * 0x165667b19e3779f9ULL) >> 32;
+    }
+
     bool operator==(const ShapeDense& other) const noexcept {
         return m == other.m && n == other.n && k == other.k;
     }
@@ -530,11 +557,7 @@ struct ShapeDense {
 
 struct ShapeDenseHash {
     size_t operator()(const ShapeDense& s) const noexcept {
-        // Mix the high bits as K and N are usually multiples of large powers of two.
-        uint64_t x = uint64_t(s.m) * 0x9e3779b185ebca87ULL ^
-                     uint64_t(s.n) * 0xc2b2ae3d27d4eb4fULL ^
-                     uint64_t(s.k) * 0x165667b19e3779f9ULL;
-        return x ^ (x >> 32);
+        return s.hash();
     }
 };
 
@@ -895,20 +918,22 @@ static size_t packet_size(const Contract& cfg) {
     return offsetof(Packet, maps) + sizeof(CUtensorMap) * (cfg.abi == Abi::LegacyW64 ? 5 : cfg.maps);
 }
 
-struct DenseChoice;
+struct DenseWarmup;
 
 struct glptx_plan {
     Launch launch;
     ShapeDense shape;
+    int bucket_m;
     Contract contract;
     size_t bytes;
     std::shared_ptr<const Kernel> kernel;
     std::shared_ptr<const Templates> maps;
-    std::shared_ptr<DenseChoice> choice;
+    std::shared_ptr<DenseWarmup> warmup;
+    const glptx_plan* resolved() const;
 
     glptx_plan(std::shared_ptr<const Kernel> kernel, ShapeDense s)
         : launch{kernel->module->fn, s.m == 0 ? 0u : unsigned((1+(s.m-1)/kernel->bm)*(s.n/kernel->bn)),
-                 kernel->threads, kernel->shared}, shape(s), contract(kernel->contract),
+                 kernel->threads, kernel->shared}, shape(s), bucket_m(s.m), contract(kernel->contract),
           bytes(packet_size(contract)), kernel(std::move(kernel)) {
         launch.grid = std::min(launch.grid, this->kernel->max_ctas);
         if (s.m && contract.maps)
@@ -916,149 +941,137 @@ struct glptx_plan {
     }
 };
 
-// Readers inspect one immutable key only after its pointer is published.
-// One writer appends under the dispatch mutex. Slots are never removed.
-// Old tables are retained only on geometric growth, so total space is O(N).
 namespace {
-struct Table {
+// Shared by dense and activation dispatch. Only a miss takes the writer
+// lock. A resize publishes a new table and keeps the old readers safe.
+template<class Key, class Value>
+class ShapeCache {
     struct Slot {
-        uint64_t mn;
-        int k;
+        Key key;
         uint32_t mask;
-        std::atomic<const glptx_plan*> plan{nullptr};
+        std::atomic<Value*> value{nullptr};
     };
-    static_assert(std::atomic<const glptx_plan*>::is_always_lock_free);
-    static std::unique_ptr<Slot[]> allocate(size_t capacity) {
-        require(capacity && capacity-1 <= UINT32_MAX, "Too many PTX plans");
-        std::unique_ptr<Slot[]> slots(new Slot[capacity]);
-        slots[0].mask = static_cast<uint32_t>(capacity - 1);
-        return slots;
+    std::unique_ptr<Slot[]> slots;
+    std::vector<std::unique_ptr<Slot[]>> retired;
+    std::atomic<Slot*> published{nullptr};
+    size_t count = 0;
+
+    static void insert(Slot* table, const Key& key, Value* value) {
+        const auto mask = table[0].mask;
+        auto i = key.hash() & mask;
+        while (table[i].value.load(std::memory_order_relaxed)) i = (i+1) & mask;
+        table[i].key = key;
+        table[i].value.store(value, std::memory_order_release);
     }
-    static uint64_t key(int m, int n) {
-        return (uint64_t(uint32_t(m)) << 32) | uint32_t(n);
-    }
-    static size_t index(uint64_t mn, int k, size_t mask) {
-        uint64_t h = mn * 0x9e3779b185ebca87ULL + uint64_t(k) * 0xc2b2ae3d27d4eb4fULL;
-        h ^= h >> 32;
-        return ((h * 0x165667b19e3779f9ULL) >> 32) & mask;
-    }
-    static const glptx_plan* find(const Slot* slots, int m, int n, int k) {
-        const size_t mask = slots[0].mask;
-        const uint64_t mn = key(m, n);
-        for (auto i = index(mn, k, mask); ; i = (i + 1) & mask) {
-            auto& slot = slots[i];
-            auto* p = slot.plan.load(std::memory_order_acquire);
-            if (!p || (slot.mn == mn && slot.k == k)) return p;
+public:
+    Value* find(const Key& key) const {
+        const auto* table = published.load(std::memory_order_acquire);
+        if (!table) return nullptr;
+        const auto mask = table[0].mask;
+        for (auto i = key.hash() & mask; ; i = (i+1) & mask) {
+            auto* value = table[i].value.load(std::memory_order_acquire);
+            if (!value || table[i].key == key) return value;
         }
     }
-    static void insert(Slot* slots, const glptx_plan& p) {
-        const size_t mask = slots[0].mask;
-        uint64_t mn = key(p.shape.m, p.shape.n);
-        auto i = index(mn, p.shape.k, mask);
-        while (slots[i].plan.load(std::memory_order_relaxed)) i = (i + 1) & mask;
-        slots[i].mn = mn;
-        slots[i].k = p.shape.k;
-        slots[i].plan.store(&p, std::memory_order_release);
+    void add(const Key& key, Value* value) {
+        if (!slots || 2 * count >= slots[0].mask) {
+            const size_t size = slots ? 2 * (size_t(slots[0].mask) + 1) : 32;
+            require(size-1 <= UINT32_MAX, "Too many PTX plans");
+            auto next = std::make_unique<Slot[]>(size);
+            next[0].mask = uint32_t(size-1);
+            if (slots) {
+                for (size_t i = 0; i < size / 2; ++i)
+                    if (auto* v = slots[i].value.load(std::memory_order_relaxed))
+                        insert(next.get(), slots[i].key, v);
+                retired.emplace_back(std::move(slots));
+            }
+            slots = std::move(next);
+            published.store(slots.get(), std::memory_order_release);
+        }
+        insert(slots.get(), key, value);
+        ++count;
+    }
+};
+
+// A policy change affects future resolutions only. Existing clients own
+// stable handles. Fast may reuse an already measured max result.
+template<class Key, class Value>
+struct Selections {
+    ShapeCache<Key,Value> offline, fast, full;
+    Value* find(const Key& key, tune::Mode mode) const {
+        if (mode == tune::Mode::Disabled) return offline.find(key);
+        auto* best = full.find(key);
+        if (mode == tune::Mode::Max || (best && best->resolved())) return best;
+        return fast.find(key);
+    }
+    void add(const Key& key, tune::Mode mode, Value* value) {
+        if (mode == tune::Mode::Disabled) offline.add(key, value);
+        else if (mode == tune::Mode::Fast) fast.add(key, value);
+        else full.add(key, value);
     }
 };
 } // namespace
 
-namespace {
-std::string dense_key(ShapeDense s) {
-    return std::to_string(s.m) + "x" + std::to_string(s.k) + "x" + std::to_string(s.n);
-}
+// Plans resolved before the first measurement share a winner index.
+// Each plan keeps its own grid, tensor maps and true M.
+struct DenseWarmup {
+    struct Decision {
+        std::mutex mutex;
+        std::atomic<int> winner{-1};
+    };
+    std::shared_ptr<Decision> decision;
+    std::shared_ptr<tune::Tuner> tuner;
+    tune::Mode mode;
+    std::vector<glptx_plan> candidates;
 
-// One-shot loads outlive their temporary dispatch. Keep just the measurements,
-// never device memory, module handles or application pointers. A changed
-// manifest, device context or path must not inherit another bundle's results.
-std::shared_ptr<tune::Tuner> one_shot_tuner(CUcontext ctx, const fs::path& path, const std::string& text,
-                                            const std::shared_ptr<tune::Options>& options) {
-    unsigned long long id;
-    check(cuCtxGetId(ctx, &id), "cuCtxGetId");
-    auto key = std::to_string(id) + ":" + path.string() + ":" + sha256(text);
-    static std::mutex mutex;
-    static std::unordered_map<std::string, std::shared_ptr<tune::Tuner>> cache;
-    std::lock_guard<std::mutex> lock(mutex);
-    if (auto i = cache.find(key); i != cache.end()) return i->second;
-    if (cache.size() >= 16) cache.erase(cache.begin());
-    return cache.emplace(key, std::make_shared<tune::Tuner>(options)).first->second;
-}
-} // namespace
-
-// A pending binding can outlive its dispatch. Share the immutable routing
-// data and serialize the first lazy decoding of calibration measurements.
-struct DenseRoutes {
-    Manifest source;
-    const json* profile = nullptr;
-    int sms = 0;
-    std::string gpu;
-    std::mutex mutex;
-
-    const json& offline(ShapeDense s) {
-        std::lock_guard<std::mutex> lock(mutex);
-        return select_variant(source, profile, sms, gpu, s.m, s.n, s.k);
-    }
+    const glptx_plan* measure(int bucket_m, const glptx_buffers& b, CUstream stream);
 };
 
-struct DenseChoice {
-    const ShapeDense shape;
-    const std::shared_ptr<tune::Options> options;
-    const std::shared_ptr<tune::Tuner> tuner;
-    std::shared_ptr<DenseRoutes> routes;
-    std::vector<std::shared_ptr<const Kernel>> kernels;
-    std::atomic<const glptx_plan*> ready{nullptr}, offline_ready{nullptr};
-    std::unique_ptr<glptx_plan> winner, offline;
-    std::mutex mutex;
-
-    DenseChoice(ShapeDense s, const std::shared_ptr<tune::Options>& options,
-                const std::shared_ptr<tune::Tuner>& tuner, const std::shared_ptr<DenseRoutes>& routes)
-        : shape(s), options(options), tuner(tuner), routes(routes) {}
-
-    const glptx_plan* current() const {
-        if (auto* hit = ready.load(std::memory_order_acquire)) return hit;
-        return options->policy.load() == tune::Mode::Disabled ?
-               offline_ready.load(std::memory_order_acquire) : nullptr;
-    }
-    const glptx_plan* select(const glptx_buffers& b, CUstream stream);
-};
+const glptx_plan* glptx_plan::resolved() const {
+    if (!warmup) return this;
+    const int i = warmup->decision->winner.load(std::memory_order_acquire);
+    return i < 0 ? nullptr : &warmup->candidates[i];
+}
 
 struct glptx_dispatch {
-    std::unique_ptr<Table::Slot[]> owner = Table::allocate(32);
-    std::vector<std::unique_ptr<Table::Slot[]>> retired;
-    std::atomic<const Table::Slot*> ready{owner.get()};
+    // Hot lookups always return a plan for the actual shape.
+    Selections<ShapeDense, const glptx_plan> selected, representatives;
+    tune::Buckets buckets;
     std::mutex mutex;
     std::deque<glptx_plan> plans;
     fs::path path;
     CUcontext ctx;
     std::string target;
-    std::shared_ptr<DenseRoutes> routes = std::make_shared<DenseRoutes>();
     Operation op;
+    Manifest source;
+    const json* profile = nullptr;
+    int sms = 0;
+    std::string gpu;
     fs::path quant_dir;
     json quant_manifest;
     const json* quant_profile = nullptr;
     std::unordered_map<ShapeDense, const json*, ShapeDenseHash> exact;
-    std::unordered_map<const json*, std::shared_ptr<const Kernel>> kernels;
-
     std::shared_ptr<tune::Options> options;
     std::shared_ptr<tune::Tuner> tuner;
-    // Offline routes must never hide a tuning miss. Both timed modes share
-    // the other table. Switching tables leaves all borrowed plans valid.
-    std::unique_ptr<Table::Slot[]> inactive;
-    std::deque<glptx_plan> inactive_plans;
+    std::unordered_map<const json*, std::shared_ptr<const Kernel>> kernels;
 
-    void set_policy(tune::Mode mode) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if ((options->policy.load() == tune::Mode::Disabled) != (mode == tune::Mode::Disabled)) {
-            if (!inactive) inactive = Table::allocate(32);
-            owner.swap(inactive);
-            plans.swap(inactive_plans);
-            ready.store(owner.get(), std::memory_order_release);
+    std::shared_ptr<const Kernel> load_kernel(const json* v, ShapeDense s) {
+        auto& kernel = kernels[v];
+        if (!kernel || !v) {
+            auto a = read_artifact(path, v, target, op, s.m, s.n, s.k);
+            kernel = std::make_shared<Kernel>(a, ctx, op);
         }
-        options->policy.store(mode);
+        return kernel;
+    }
+    bool use_fast(const json& item, int m) const {
+        if (!profile || !profile->contains("fast_m_ranges")) return true;
+        const auto& ranges = profile->at("fast_m_ranges");
+        require(ranges.is_object(), "Invalid fast tuning ranges");
+        auto it = ranges.find(item.at("file").get_ref<const std::string&>());
+        return it == ranges.end() || in_range(*it, m);
     }
 
-    explicit glptx_dispatch(const char* filename, const char* requested = nullptr, const char* mode = nullptr,
-                            bool one_shot = false)
+    explicit glptx_dispatch(const char* filename, const char* requested = nullptr, const char* mode = nullptr)
         : path(fs::absolute(filename)), options(std::make_shared<tune::Options>(tune::mode(mode))),
           tuner(std::make_shared<tune::Tuner>(options)) {
         CUdevice device;
@@ -1083,16 +1096,11 @@ struct glptx_dispatch {
             return;
         }
         require(path.extension() == ".json", "Expected manifest JSON or PTX");
-        auto& source = routes->source;
-        auto& profile = routes->profile;
-        check(cuDeviceGetAttribute(&routes->sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device), "SM count");
+        check(cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device), "SM count");
         char name[256]{};
         check(cuDeviceGetName(name, sizeof(name), device), "cuDeviceGetName");
-        routes->gpu = name;
-        auto raw = read_file(path);
-        if (one_shot && options->policy != tune::Mode::Disabled)
-            tuner = one_shot_tuner(ctx, path, raw, options);
-        source.load(std::move(raw));
+        gpu = name;
+        source.load(read_file(path));
         auto& manifest = source.data;
         if (manifest.value("kernel_type", "") == "activation_quant") {
             quant_dir = path.parent_path();
@@ -1101,11 +1109,12 @@ struct glptx_dispatch {
             return;
         }
         op.select(manifest, requested);
+        buckets.load(manifest);
         auto& variants = manifest.at("variants");
         require(variants.is_array(), "Invalid PTX variants");
         variants.erase(std::remove_if(variants.begin(), variants.end(),
                        [&](const json& v){ return v.at("target") != target || v.at("operation") != op.name; }), variants.end());
-        profile = dispatch_profile(manifest, op, routes->sms, routes->gpu, target);
+        profile = dispatch_profile(manifest, op, sms, gpu, target);
         const auto& spec = manifest.contains("operations") ? manifest.at("operations").at(op.name) : manifest;
         if (spec.contains("activation_bundle")) {
             const auto& bundle = spec.at("activation_bundle").get_ref<const std::string&>();
@@ -1143,74 +1152,102 @@ struct glptx_dispatch {
         for (const auto& row : profiles) {
             if (row.value("kernel_type", "") != "activation_quant" || row.value("operation", "") != name ||
                 (op.format && row.value("for_operation", legacy_operation) != op.name) ||
-                row.at("target") != target || row.at("gpu") != routes->gpu || row.at("sm_count") != routes->sms) continue;
+                row.at("target") != target || row.at("gpu") != gpu || row.at("sm_count") != sms) continue;
             require(!quant_profile, "Ambiguous activation quantization profile");
             quant_profile = &row;
         }
     }
 
-    const std::shared_ptr<const Kernel>& load_kernel(const json* v, ShapeDense s) {
-        auto& kernel = kernels[v];
-        if (!kernel || !v) {
-            auto a = read_artifact(path, v, target, op, s.m, s.n, s.k);
-            kernel = std::make_shared<Kernel>(a, ctx, op);
+    ShapeDense tuning_key(ShapeDense s) const {
+        const int upper = buckets(s.m);
+        // The offline pilot also computes an int32 grid for the upper bound.
+        if (upper == s.m || int64_t(upper) * std::max(s.n, s.k) > INT32_MAX) return s;
+        // A fixed-M or full-tile kernel may be legal at only one of these
+        // sizes. Keep those candidate sets separate in both directions.
+        for (const auto& v : source.data.at("variants")) {
+            if (accepts_layout(source.data, v) &&
+                    supports(v, s.m, s.n, s.k) != supports(v, upper, s.n, s.k))
+                return s;
         }
-        return kernel;
+        return {upper, s.n, s.k};
+    }
+
+    std::shared_ptr<DenseWarmup> shortlist(ShapeDense s, ShapeDense key, tune::Mode mode,
+                                           const glptx_plan* representative) {
+        auto warmup = std::make_shared<DenseWarmup>();
+        warmup->tuner = tuner;
+        warmup->mode = mode;
+        if (representative) {
+            const auto& prior = *representative->warmup;
+            warmup->decision = prior.decision;
+            warmup->candidates.reserve(prior.candidates.size());
+            for (const auto& plan : prior.candidates)
+                warmup->candidates.emplace_back(plan.kernel, s);
+            return warmup;
+        }
+        warmup->decision = std::make_shared<DenseWarmup::Decision>();
+        std::vector<const json*> items;
+        for (const auto& item : source.data.at("variants"))
+            if (accepts_layout(source.data, item) && supports(item, s.m, s.n, s.k))
+                items.push_back(&item);
+        require(!items.empty(), "No compatible full tile in manifest");
+        if (mode == tune::Mode::Fast) {
+            auto end = std::stable_partition(items.begin(), items.end(),
+                [&](const json* item) { return use_fast(*item, key.m); });
+            if (end != items.begin()) items.erase(end, items.end());
+        }
+        // A missing or pruned offline hint must never exclude a candidate.
+        const auto* preferred = select_variant(source, profile, sms, gpu, key.m, key.n, key.k, false);
+        auto pilot = std::find(items.begin(), items.end(), preferred);
+        if (pilot != items.end()) std::iter_swap(items.begin(), pilot);
+        warmup->candidates.reserve(items.size());
+        for (auto* v : items) {
+            require(v->at("layout") == items.front()->at("layout"), "Mixed PTX layouts require weight_layout");
+            warmup->candidates.emplace_back(load_kernel(v, s), s);
+        }
+        return warmup;
     }
 
     const glptx_plan* prepare(ShapeDense s) {
         require(op.format, "Expected a dense PTX manifest");
         std::lock_guard<std::mutex> guard(mutex);
-        if (auto* p = Table::find(owner.get(), s.m, s.n, s.k)) return p;
+        const auto mode = options->policy.load();
+        if (auto* p = selected.find(s, mode)) return p;
         check_dimensions(*op.format, s.m, s.n, s.k);
         CUcontext current;
         check(cuCtxGetCurrent(&current), "cuCtxGetCurrent");
         require(ctx == current, "PTX dispatch requires its original CUDA context");
-        auto it = exact.find(s);
-        const json* v = it == exact.end() ? nullptr : it->second;
-        std::shared_ptr<DenseChoice> choice;
-        const auto mode = options->policy.load();
-        const auto& source = routes->source;
-        if (!v && !source.data.is_null()) {
-            if (!s.m) {
-                v = &select_packer(source.data, routes->gpu, s.n, s.k, routes->profile || mode != tune::Mode::Disabled);
-            } else if (mode == tune::Mode::Disabled) {
-                v = &routes->offline(s);
+
+        auto key = s;
+        if (source.data.is_null()) {
+            plans.emplace_back(load_kernel(nullptr, s), s);
+        } else if (!s.m) {
+            const auto& v = select_packer(source.data, gpu, s.n, s.k, profile || mode != tune::Mode::Disabled);
+            plans.emplace_back(load_kernel(&v, s), s);
+        } else if (auto it = exact.find(s); it != exact.end()) {
+            plans.emplace_back(load_kernel(it->second, s), s);
+        } else if (mode == tune::Mode::Disabled) {
+            const auto* v = select_variant(source, profile, sms, gpu, s.m, s.n, s.k, true);
+            plans.emplace_back(load_kernel(v, s), s);
+        } else {
+            key = tuning_key(s);
+            if (auto hit = exact.find(key); hit != exact.end()) {
+                plans.emplace_back(load_kernel(hit->second, s), s);
             } else {
-                // The flat table handles repeat calls. A fresh one-shot
-                // dispatch can also reuse measurements from a previous load.
-                {
-                    std::lock_guard<std::mutex> lock(tuner->mutex);
-                    auto hit = tuner->records.find(dense_key(s));
-                    if (hit != tuner->records.end())
-                        v = candidate(source.data, hit->at("file"), s.m, s.n, s.k);
-                }
-                if (!v) {
-                    choice = std::make_shared<DenseChoice>(s, options, tuner, routes);
-                    for (const auto& item : source.data.at("variants")) {
-                        if (!accepts_layout(source.data,item) || !supports(item,s.m,s.n,s.k)) continue;
-                        if (!v) v = &item;
-                        require(v->at("layout") == item.at("layout"), "Mixed PTX layouts require weight_layout");
-                        choice->kernels.push_back(load_kernel(&item,s));
-                    }
-                    require(v, "No compatible full tile in manifest");
+                auto* prior = representatives.find(key, mode);
+                auto* winner = prior ? prior->resolved() : nullptr;
+                if (winner) {
+                    plans.emplace_back(winner->kernel, s);
+                } else {
+                    auto warmup = shortlist(s, key, mode, prior);
+                    plans.push_back(warmup->candidates.front());
+                    plans.back().warmup = std::move(warmup);
+                    if (!prior) representatives.add(key, mode, &plans.back());
                 }
             }
         }
-        // Until the first launch, the initial kernel supplies the common
-        // format and packer only. glptx_id never reports it as a winner.
-        const auto& kernel = load_kernel(v, s);
-        const size_t capacity = size_t(owner[0].mask) + 1;
-        if (2 * (plans.size()+1) > capacity) {
-            auto next = Table::allocate(2 * capacity);
-            for (auto& p : plans) Table::insert(next.get(), p);
-            retired.emplace_back(std::move(owner));
-            owner = std::move(next);
-            ready.store(owner.get(), std::memory_order_release);
-        }
-        plans.emplace_back(kernel, s);
-        plans.back().choice = std::move(choice);
-        Table::insert(owner.get(), plans.back());
+        plans.back().bucket_m = key.m;
+        selected.add(s, mode, &plans.back());
         return &plans.back();
     }
 };
@@ -1270,43 +1307,42 @@ CUresult submit(const glptx_plan& p, const glptx_buffers& b, CUstream stream, bo
 }
 } // namespace
 
-// Defer the measurement until the caller has supplied all real operands.
-// Every compatible dense kernel overwrites C and leaves its inputs intact.
-const glptx_plan* DenseChoice::select(const glptx_buffers& b, CUstream stream) {
-    if (auto* hit = ready.load(std::memory_order_acquire)) return hit;
-    std::lock_guard<std::mutex> lock(mutex);
-    if (winner) return winner.get();
+const glptx_plan* DenseWarmup::measure(int bucket_m, const glptx_buffers& b, CUstream stream) {
+    std::lock_guard<std::mutex> guard(decision->mutex);
+    const int i = decision->winner.load(std::memory_order_relaxed);
+    if (i >= 0) return &candidates[i];
+    tune::require_uncaptured(stream);
     CUcontext ctx;
     check(cuCtxGetCurrent(&ctx), "cuCtxGetCurrent");
-    require(ctx == kernels.front()->module->ctx, "PTX tuning requires the plan's CUDA context");
-    // Sample the live policy only once the real buffers are available.
-    // An offline launch must leave the timed lookup eligible for tuning.
-    const auto mode = options->policy.load();
-    if (mode == tune::Mode::Disabled) {
-        if (!offline) {
-            const auto& file = routes->offline(shape).at("file");
-            auto it = std::find_if(kernels.begin(), kernels.end(),
-                                   [&](const auto& kernel) { return kernel->name + ".ptx" == file; });
-            require(it != kernels.end(), "Incompatible offline PTX selection");
-            offline = std::make_unique<glptx_plan>(*it, shape);
-            offline_ready.store(offline.get(), std::memory_order_release);
-        }
-        return offline.get();
-    }
-    std::vector<glptx_plan> candidates;
+    const auto& first = candidates.front();
+    require(ctx == first.kernel->module->ctx, "PTX tuning requires the plan's CUDA context");
     std::vector<std::string> files;
-    candidates.reserve(kernels.size());
-    for (const auto& k : kernels) {
-        candidates.emplace_back(k,shape);
-        files.push_back(k->name + ".ptx");
-    }
-    auto best = tuner->measure(dense_key(shape), files, mode, stream,
-        [&](size_t i, CUstream capture) { return submit(candidates[i], b, capture, false); });
-    winner = std::make_unique<glptx_plan>(std::move(candidates[best]));
-    kernels.clear();
-    routes.reset();
-    ready.store(winner.get(),std::memory_order_release);
-    return winner.get();
+    for (const auto& plan : candidates) files.push_back(plan.kernel->name + ".ptx");
+    const auto shape = first.shape;
+    const auto& fmt = first.kernel->format;
+    const size_t mk = size_t(shape.m)*shape.k, nk = size_t(shape.n)*shape.k;
+    // The dense ABI uses byte scales and BF16 output. Only B and its
+    // scales rotate. Keep all operation-specific sizes out of the tuner.
+    const size_t a_bytes = mk * fmt.activation_bits / 8;
+    const size_t sa_bytes = mk / fmt.group_size;
+    const size_t c_bytes = size_t(shape.m) * shape.n * sizeof(uint16_t);
+    tune::Inputs inputs{b.b, nk * fmt.weight_bits / 8, b.b_scales, nk / fmt.group_size,
+                        a_bytes + sa_bytes + c_bytes};
+    const ShapeDense key{bucket_m, shape.n, shape.k};
+    const auto best = tuner->measure(key, shape.m, files, mode, stream, inputs, 0,
+        [&](size_t i, CUstream capture, CUdeviceptr weight, CUdeviceptr scales) {
+            auto args = b;
+            args.b = weight;
+            args.b_scales = scales;
+            return submit(candidates[i], args, capture, false);
+        },
+        [&](const tune::CacheReader& reader, CUstream st) {
+            // Model freshly quantized activations without timing quantization.
+            reader.read(b.a, a_bytes, st);
+            reader.read(b.a_scales, sa_bytes, st);
+        });
+    decision->winner.store(int(best), std::memory_order_release);
+    return &candidates[best];
 }
 
 namespace {
@@ -1319,40 +1355,14 @@ template<class F> CUresult launch_checked(F fn) {
     }
 }
 
-// Early and late bindings share the same inline payload. Publish it only
-// after construction succeeds, then discard the pending state. Concurrent
-// cold callers wait on the handle's once_flag without reading pending.
-template<class Payload>
-struct Binding {
-    struct Pending {
-        std::shared_ptr<DenseChoice> choice;
-        glptx_buffers buffers;
-    };
-    mutable std::atomic<bool> ready{false};
-    mutable std::once_flag init;
-    mutable std::optional<Payload> payload;
-    mutable std::unique_ptr<Pending> pending;
+const glptx_plan& require_ready(const glptx_plan& plan) {
+    auto* ready = plan.resolved();
+    require(ready, "Warm up this shape with glptx_gemm_prepared or plan(...) before binding");
+    return *ready;
+}
+} // namespace
 
-    Binding(const glptx_plan& p, const glptx_buffers& b) {
-        if (p.choice) {
-            pending = std::make_unique<Pending>(Pending{p.choice, b});
-        } else {
-            payload.emplace(p, b);
-            ready.store(true, std::memory_order_relaxed);
-        }
-    }
-
-    void prepare(CUstream stream, const glptx_buffers* dynamic = nullptr) const {
-        std::call_once(init, [&] {
-            const auto& b = dynamic ? *dynamic : pending->buffers;
-            payload.emplace(*pending->choice->select(b, stream), b);
-            pending.reset();
-            ready.store(true, std::memory_order_release);
-        });
-    }
-};
-
-struct LaunchPacket {
+struct glptx_call {
     Launch launch;
     size_t bytes;
     // The driver expects mutable pointers into this immovable launch packet.
@@ -1361,7 +1371,7 @@ struct LaunchPacket {
     std::unique_ptr<Packet> packet;
     std::shared_ptr<Module> lifetime;
 
-    LaunchPacket(const glptx_plan& p, const glptx_buffers& b)
+    glptx_call(const glptx_plan& p, const glptx_buffers& b)
         : launch(p.launch), bytes(p.bytes),
           extra{CU_LAUNCH_PARAM_BUFFER_POINTER, &small, CU_LAUNCH_PARAM_BUFFER_SIZE,
                 &bytes, CU_LAUNCH_PARAM_END}, lifetime(p.kernel->module) {
@@ -1373,55 +1383,29 @@ struct LaunchPacket {
             extra[1] = packet.get();
         }
     }
-    LaunchPacket(const LaunchPacket&) = delete;
+    glptx_call(const glptx_call&) = delete;
     CUresult submit(CUstream stream) const { return launch.submit(extra, stream); }
 };
 
-struct WeightPlan {
+struct glptx_weights {
     glptx_plan plan;
-    WeightPlan(const glptx_plan& p, const glptx_buffers& b) : plan(p) {
+    CUdeviceptr b, sb;
+    glptx_weights(const glptx_plan& p, CUdeviceptr data, CUdeviceptr scales)
+        : plan(p), b(data), sb(scales) {
         const auto& cfg = p.contract;
         if (cfg.sb_rows) {
             auto maps = std::make_shared<Templates>(*p.maps);
-            check(replace(maps->initial.maps[cfg.maps-2], b.b_scales), "binding weight scales");
+            check(replace(maps->initial.maps[cfg.maps-2], sb), "binding weight scales");
             plan.maps = std::move(maps);
         }
     }
 };
-} // namespace
-
-struct glptx_call : Binding<LaunchPacket> {
-    using Binding::Binding;
-};
-
-struct glptx_weights : Binding<WeightPlan> {
-    CUdeviceptr b, sb;
-    glptx_weights(const glptx_plan& p, CUdeviceptr data, CUdeviceptr scales)
-        : Binding(p, glptx_buffers{0,data,0,scales,0,0}), b(data), sb(scales) {}
-};
-
-[[gnu::cold, gnu::noinline]] static CUresult first_weights_launch(
-        const glptx_weights* w, const glptx_buffers& b, CUstream stream) {
-    return launch_checked([&] {
-        w->prepare(stream, &b);
-        return submit(w->payload->plan, b, stream, true);
-    });
-}
-
-[[gnu::cold, gnu::noinline]] static CUresult first_bound_launch(const glptx_call* call, CUstream stream) {
-    return launch_checked([&] {
-        call->prepare(stream);
-        return call->payload->submit(stream);
-    });
-}
 
 int glptx_bind_weights(const glptx_plan* p, CUdeviceptr b, CUdeviceptr sb, glptx_weights** out) {
     return setup([&] {
         require(p && p->launch.grid && out && b && sb && ((b | sb) & 15) == 0,
                 "Expected prepared aligned NVFP4 weights");
-        if (p->choice)
-            if (auto* hit = p->choice->current()) p = hit;
-        *out = new glptx_weights(*p, b, sb);
+        *out = new glptx_weights(require_ready(*p), b, sb);
     });
 }
 void glptx_unbind_weights(glptx_weights* w) { delete w; }
@@ -1431,16 +1415,16 @@ CUresult glptx_launch_weights(const glptx_weights* w, CUdeviceptr a, CUdeviceptr
     if (!w || !(bool(a) & bool(sa) & bool(alpha) & bool(c)) || ((a | sa | alpha | c) & 15))
         return CUDA_ERROR_INVALID_VALUE;
     glptx_buffers buffers{a,w->b,sa,w->sb,alpha,c};
-    if (!w->ready.load(std::memory_order_acquire)) return first_weights_launch(w, buffers, stream);
-    return submit(w->payload->plan, buffers, stream, true);
+    return submit(w->plan, buffers, stream, true);
 }
 
 const char* glptx_error() { return error.c_str(); }
 const char* glptx_id(const glptx_plan* plan) {
-    if (plan->choice) plan = plan->choice->current();
+    plan = plan->resolved();
     return plan ? plan->kernel->name.c_str() : "";
 }
 
+int glptx_bucket_m(const glptx_plan* plan) { return plan->bucket_m; }
 const glptx_format* glptx_plan_format(const glptx_plan* plan) { return &plan->kernel->format; }
 const char* glptx_plan_operation(const glptx_plan* plan) { return plan->kernel->operation.c_str(); }
 
@@ -1460,7 +1444,7 @@ int glptx_open_tuned(const char* path, const char* operation, const char* mode, 
 int glptx_set_autotune(glptx_dispatch* d, const char* mode) {
     return setup([&] {
         require(d, "Missing PTX dispatch");
-        d->set_policy(tune::mode(mode));
+        d->options->policy.store(tune::mode(mode));
     });
 }
 int glptx_set_allocator(glptx_dispatch* d, glptx_alloc_fn alloc, glptx_free_fn release) {
@@ -1483,8 +1467,7 @@ int glptx_set_allocator(glptx_dispatch* d, glptx_alloc_fn alloc, glptx_free_fn r
 
 const glptx_plan* glptx_resolve(glptx_dispatch* dispatch, int m, int n, int k) {
     if (dispatch) {
-        const auto* table = dispatch->ready.load(std::memory_order_acquire);
-        if (auto* p = Table::find(table, m, n, k)) return p;
+        if (auto* p = dispatch->selected.find({m,n,k}, dispatch->options->policy.load())) return p;
     }
     return resolve_cold(dispatch, m, n, k);
 }
@@ -1494,7 +1477,7 @@ void glptx_close(glptx_dispatch* dispatch) { delete dispatch; }
 int glptx_load(const char* path, int m, int n, int k, glptx_plan** plan) {
     return setup([&] {
         require(path && plan && m > 0, "Expected a path, plan and positive M");
-        *plan = new glptx_plan(*glptx_dispatch(path, nullptr, nullptr, true).prepare({m, n, k}));
+        *plan = new glptx_plan(*glptx_dispatch(path).prepare({m, n, k}));
     });
 }
 int glptx_load_packer(const char* path, int n, int k, glptx_plan** plan) {
@@ -1533,16 +1516,13 @@ int glptx_bind(const glptx_plan* plan, const glptx_buffers* b, glptx_call** call
 int glptx_bind_prepared(const glptx_plan* plan, const glptx_buffers* b, glptx_call** call) {
     return setup([&] {
         require(plan && plan->launch.grid && call && b && aligned(*b), "Expected non-null, aligned NVFP4 buffers");
-        if (plan->choice)
-            if (auto* hit = plan->choice->current()) plan = hit;
-        *call = new glptx_call(*plan, *b);
+        *call = new glptx_call(require_ready(*plan), *b);
     });
 }
 void glptx_unbind(glptx_call* call) { delete call; }
 
 CUresult glptx_launch(const glptx_call* call, CUstream stream) {
-    if (!call->ready.load(std::memory_order_acquire)) return first_bound_launch(call, stream);
-    return call->payload->submit(stream);
+    return call->submit(stream);
 }
 
 CUresult glptx_gemm(const glptx_plan* plan, const glptx_buffers* b, CUstream stream) {
@@ -1554,14 +1534,11 @@ CUresult glptx_gemm(const glptx_plan* plan, const glptx_buffers* b, CUstream str
 CUresult glptx_gemm_prepared(const glptx_plan* plan, const glptx_buffers* b, CUstream stream) {
     if (!plan || !plan->launch.grid || !b || !aligned(*b))
         return CUDA_ERROR_INVALID_VALUE;
-    if (plan->choice) {
-        auto* hit = plan->choice->current();
-        if (!hit) return launch_checked([&] {
-            return submit(*plan->choice->select(*b,stream), *b, stream, false);
-        });
-        plan = hit;
-    }
-    return submit(*plan, *b, stream, false);
+    if (auto* p = plan->resolved()) return submit(*p, *b, stream, false);
+    return launch_checked([&] {
+        auto* p = plan->warmup->measure(plan->bucket_m, *b, stream);
+        return submit(*p, *b, stream, false);
+    });
 }
 
 namespace {
@@ -1629,6 +1606,8 @@ static CUresult run_generated(const QuantEntries& f, unsigned max_blocks, unsign
 }
 
 struct QuantKernel {
+    // Quantizer choices enter the index only after selection.
+    const QuantKernel* resolved() const { return this; }
     CUmodule module = nullptr;
     CUcontext ctx;
     CUfunction reduce = nullptr, pack = nullptr, decode = nullptr;
@@ -1641,7 +1620,7 @@ struct QuantKernel {
     std::once_flag once;
     std::atomic<bool> loaded{false};
     QuantKernel(const glptx_dispatch& d, const json& row, const json& variant)
-        : ctx(d.ctx), max_blocks(d.routes->sms*4), threads(variant.value("threads", 0u)),
+        : ctx(d.ctx), max_blocks(d.sms*4), threads(variant.value("threads", 0u)),
           decode_vectors(variant.value("decode_vectors", 1u)), file(variant.at("file")) {
         fs::path filename = file;
         generated = row.at("abi") == "activation_nvfp4_v2";
@@ -1723,8 +1702,8 @@ struct ActivationKey {
         return m == b.m && stride == b.stride && k == b.k && mode == b.mode &&
                dynamic == b.dynamic && weight == b.weight && aligned == b.aligned;
     }
-    size_t bucket() const {
-        return (ShapeDenseHash{}({m,stride,k}) ^ (mode*7+dynamic*13+weight*31+aligned)) & 255;
+    size_t hash() const {
+        return (ShapeDenseHash{}({m,stride,k}) ^ (mode*7+dynamic*13+weight*31+aligned));
     }
     std::string str() const {
         return std::to_string(m)+"x"+std::to_string(stride)+"x"+std::to_string(k)+"x"+
@@ -1753,31 +1732,17 @@ struct glptx_quant {
     QuantKernel* primary = nullptr;
     bool generated = false;
     mutable tune::Tuner tuner;
-    struct Entry {
-        ActivationKey key;
-        QuantKernel* kernel;
-        const Entry* next;
-    };
-    // Only a cold miss takes the writer lock. Published entries live until release.
-    mutable std::array<std::atomic<const Entry*>,256> cache{};
-    mutable std::deque<Entry> entries;
+    tune::Buckets buckets;
+    bool split_at_l2 = false;
+    mutable Selections<ActivationKey, QuantKernel> selected;
     mutable std::mutex writer;
 
-    QuantKernel* find(const ActivationKey& key) const {
-        auto p = cache[key.bucket()].load(std::memory_order_acquire);
-        for (; p; p=p->next)
-            if (p->key == key) return p->kernel;
-        return nullptr;
-    }
-    QuantKernel* publish(ActivationKey key, QuantKernel* kernel) const {
-        auto& head = cache[key.bucket()];
-        entries.push_back({key,kernel,head.load(std::memory_order_relaxed)});
-        head.store(&entries.back(),std::memory_order_release);
-        return kernel;
-    }
     glptx_quant(const glptx_dispatch& d, const json& row) : tuner(d.options) {
-        for (auto& head : cache) head.store(nullptr, std::memory_order_relaxed);
-        const auto& doc = d.quant_manifest.is_null() ? d.routes->source.data : d.quant_manifest;
+        const auto& doc = d.quant_manifest.is_null() ? d.source.data : d.quant_manifest;
+        if (!d.quant_manifest.is_null() || doc.value("kernel_type", "") == "activation_quant") {
+            buckets.load(doc);
+            split_at_l2 = doc.value("split_at_l2", false);
+        }
         if (row.contains("file")) {
             kernels.emplace_back(std::make_unique<QuantKernel>(d,row,row));
             primary = kernels.front().get();
@@ -1803,29 +1768,53 @@ struct glptx_quant {
                 auto variant = std::find_if(kernels.begin(), kernels.end(),
                     [&](const auto& v){ return v->file == it.value(); });
                 require(variant != kernels.end(), "Unknown activation autotuned_shapes target");
-                publish(key, variant->get());
+                // A full result also satisfies fast mode.
+                selected.add(key, tune::Mode::Disabled, variant->get());
+                selected.add(key, tune::Mode::Max, variant->get());
             }
         }
     }
 
     template<class Launch>
-    QuantKernel* resolve(const ActivationKey& key, CUstream stream, Launch launch) const {
-        if (auto* hit = find(key)) return hit;
+    QuantKernel* resolve(const ActivationKey& key, CUstream stream, CUdeviceptr x, Launch launch) const {
         const auto mode = tuner.options->policy.load();
+        // Preserve explicit entries even when they are inside an interval.
+        if (auto* hit = selected.find(key, mode)) return hit;
         if (mode == tune::Mode::Disabled) return primary;
+        auto group = key;
+        group.m = buckets(key.m);
+        // Dynamic packing rereads X after amax. Keep the two sides of the
+        // cache boundary separate, including above the last listed bucket.
+        if (split_at_l2 && key.dynamic && group.m != key.m) {
+            const int last_fit = (tuner.options->l2_bytes - 1) / sizeof(uint16_t) / key.stride;
+            group.m = key.m <= last_fit ? std::min(group.m, last_fit) : std::max(group.m, last_fit + 1);
+        }
+        if (group.m != key.m) {
+            if (auto* hit = selected.find(group, mode)) return hit;
+        }
         std::lock_guard<std::mutex> guard(writer);
-        if (auto* hit = find(key)) return hit;
+        if (auto* hit = selected.find(group, mode)) return hit;
         CUcontext current;
         check(cuCtxGetCurrent(&current), "quantizer context");
         require(current == primary->ctx, "Quantizer requires its original CUDA context");
         std::vector<std::string> files;
+        size_t pilot = 0;
         for (const auto& k : kernels) {
+            if (k.get() == primary) pilot = files.size();
             k->ensure(stream);
             files.push_back(k->file);
         }
-        const size_t best = tuner.measure(key.str(), files, mode, stream,
-            [&](size_t i, CUstream capture){ return launch(*kernels[i],capture); });
-        return publish(key,kernels[best].get());
+        const size_t mk = size_t(key.m)*key.k;
+        // Keep most of the L2 buffer for eviction. Dynamic scaling can read
+        // the input twice (amax and packing), so give copies half the budget.
+        const size_t copy_budget = tuner.options->l2_bytes / (key.dynamic ? 8 : 4);
+        tune::Inputs inputs{x, size_t(key.m)*key.stride*2, 0, 0, mk/2 + mk/16, copy_budget};
+        const size_t best = tuner.measure(group, key.m, files, mode, stream, inputs, pilot,
+            [&](size_t i, CUstream capture, CUdeviceptr input, CUdeviceptr) {
+                return launch(*kernels[i], capture, input);
+            });
+        selected.add(group, mode, kernels[best].get());
+        return kernels[best].get();
     }
 };
 
@@ -1884,14 +1873,14 @@ CUresult glptx_quantize_for_gemm(const glptx_quant* q, int m, int stride, int k,
         const ActivationKey key{m,stride,k,mode,dynamic,weight != 0,(x & 15) == 0};
         if ((out & 3) || (dynamic && !scratch && !fused_v2(m,stride,k,mode,x,out)))
             return CUDA_ERROR_INVALID_VALUE;
-        auto launch = [&](const QuantKernel& v, CUstream st) {
+        auto launch = [&](const QuantKernel& v, CUstream st, CUdeviceptr input) {
             return run_generated(v.modes[mode], v.max_blocks, v.threads, v.decode_vectors, s,
-                                 mode, dynamic, x, out, scales, meta, scratch, weight, st);
+                                 mode, dynamic, input, out, scales, meta, scratch, weight, st);
         };
         return launch_checked([&] {
-            auto* kernel = q->resolve(key, stream, launch);
+            auto* kernel = q->resolve(key, stream, x, launch);
             kernel->ensure(stream);
-            return launch(*kernel, stream);
+            return launch(*kernel, stream, x);
         });
     }
     const auto* legacy = q->primary;

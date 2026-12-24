@@ -185,15 +185,20 @@ select it via `VLLM_GEMLITE_ONTHEFLY_QUANT`.
 
 | Name                          | Default   | Purpose                                              |
 | ----------------------------- | --------- | ---------------------------------------------------- |
+| `GEMLITE_BACKEND` | `triton` | For [native PTX](../ptx/README.md), set `GEMLITE_BACKEND=ptx` with the Linux package installed. When GemLite is enabled, NVFP4 activation quantization and GEMM both use PTX. Other quantization formats keep their stock vLLM kernels by default. Each layer packs weights once at load time. |
+| `GEMLITE_PTX_AUTOTUNE` | `fast` | Measure compatible candidates on a cache miss. Use `max` for extra samples or `none` for offline selection. Warm up both operations before graph capture. |
+| `GEMLITE_PTX_MANIFEST` | (unset) | Override the bundled SM120 manifest with a trusted absolute path readable by all workers. |
 | `VLLM_GEMLITE_ENABLE`         | `0`       | Set to `"1"` to route pre-quantized checkpoints through gemlite. Required for `vllm serve` (both plugin and bootstrap paths). |
-| `VLLM_GEMLITE_FUSE_ACT_QUANT` | `1` | Fuse eligible GemLite MLP activations with input quantization. Set to `0` to disable fusion while keeping GemLite enabled. |
+| `VLLM_GEMLITE_FUSE_ACT_QUANT` | `1` | Fuse eligible MLP activations with input quantization. This controls fusion only. The selected backend still quantizes the input. |
 | `VLLM_GEMLITE_ENABLE_LIST`    | (unset)   | Comma-separated subset of `SUPPORTED` scheme names.  |
 | `VLLM_GEMLITE_ONTHEFLY_QUANT` | (unset)   | Preset name — enables on-the-fly quantization (fp16/bf16 checkpoints only). |
 | `VLLM_GEMLITE_SKIP_MODULES`   | `lm_head,visual,vision` | Comma-separated module names to leave unquantized (on-the-fly only). |
 
 ## Notes
 
-- **Autotune cache** — first call on a new shape runs Triton autotune (can
+- **PTX warmup** — warm up GEMM and activation quantization for each graph size before capture. A first measurement during capture raises a warmup error. On vLLM versions with `VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME`, leave it at `0` so each size gets an eager pass. Each tuning pass uses one temporary PyTorch allocation sized to the device's L2 cache. An exact manifest winner skips timing.
+- **Batch sizes** — replay uses the captured size. For example, three decode tokens can run in a compatible four-token graph without tuning M=3. An eager batch uses its actual scheduled token count. With a budget of 16,384 tokens a single 17,413-token prompt can run as 16,384 and 1,029 tokens. With PTX autotuning, the 1,029-token remainder shares a dense kernel choice with 1,103 tokens via bucket 1,536. The bundled NVFP4 quantizer also uses bucket 1,536 for these Glimmer sizes. Both forward passes still launch at the actual row count. Verified exact entries take priority.
+- **Triton backend autotune cache** — first call on a new shape runs Triton autotune (can
   take minutes). Decisions are persisted to `/tmp/gemlite_cache.json` and
   reused on subsequent runs.
 - **CUDA graphs** — keep them on (vLLM default). Gemlite kernels are
