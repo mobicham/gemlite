@@ -186,7 +186,10 @@ class TestBackendSelection(unittest.TestCase):
                 self.assertEqual(len(launch["params"]), 7 if maps else 9)
                 self.assertEqual(h["constexpr"]["use_tma"], bool(maps))
                 self.assertNotIn(b"gemm_MX_kernel_param_", body)
-                if not maps:
+                if maps:
+                    self.assertEqual(maps[-1][0:2], ["c", 32])
+                    self.assertEqual(maps[-1][3], 64)
+                else:
                     self.assertNotIn(b"maps[", body)
                 self.assertEqual(hashlib.sha256(body).hexdigest(), h["body_sha256"])
                 for field in ("body_sha256", "layout", "constraints", "target", "operation"):
@@ -248,8 +251,9 @@ class TestPTX(unittest.TestCase):
         for variant in manifest["variants"]:
             for m, k, n in variant["validated_shapes"]:
                 with self.subTest(file=variant["file"], m=m, k=k, n=n):
-                    expected = winners.get(f"{m}x{k}x{n}", variant["file"])
-                    self.assertEqual(ptx.load(self.manifest, m, n, k).kernel_id + ".ptx", expected)
+                    # Audit history describes compatible files, independent of routing.
+                    direct = ptx.load(self.manifest.with_name(variant["file"]), m, n, k)
+                    self.assertEqual(direct.kernel_id + ".ptx", variant["file"])
         for m, n, k, expected in [
             (1, 4608, 6656, "gemv_1x16x128_v2"),
             (1, 1280, 8192, "gemv_1x16x128_v1"),
@@ -272,7 +276,7 @@ class TestPTX(unittest.TestCase):
             (29, 5888, 22016, "gemm_16x32x128"),  # Nearby N and K. Keep ranking.
             (160, 4608, 6656, "gemm_32x64x128"),
             (257, 39936, 6656, "gemm_128x256x128_v2"),
-            (320, 39936, 6656, "gemm_128x128x128_v2"),
+            (320, 39936, 6656, "gemm_128x256x128_v2"),
             (640, 39936, 6656, "gemm_128x128x128_v2"),
             (641, 39936, 6656, "gemm_128x256x128_v2"),
             (4096, 6656, 19968, "gemm_128x128x128_v2"),
@@ -286,7 +290,8 @@ class TestPTX(unittest.TestCase):
         ]:
             with self.subTest(m=m, n=n, k=k):
                 plan = ptx.load(None, m, n, k)
-                self.assertEqual(plan.kernel_id, expected)
+                routed = winners.get(f"{m}x{k}x{n}", expected + ".ptx")
+                self.assertEqual(plan.kernel_id + ".ptx", routed)
                 self.assertIs(plan, ptx.load(self.manifest, m, n, k))
 
     def test_splitk_limits(self):
@@ -465,6 +470,23 @@ class TestPTX(unittest.TestCase):
             self.assertEqual(one.bucket_m, 1)
             self.assertTrue((one(*self.dense_inputs(1, 512, 512)) == 512).all().item())
             self.assertNotEqual(one.kernel_id, "gemm_2x32x128")
+
+            # A measured fixed-M winner must also stay out of the M=1 plan.
+            profile = doc["dispatch_profiles"][0]
+            profile["autotuned_shapes"] = {}
+            profile["fast_m_ranges"] = {
+                v["file"]: [4, 32] for v in doc["variants"]
+                if v["file"] not in ("gemm_1x32x128.ptx", "gemm_2x32x128.ptx")
+            }
+            measured = path.with_name("measured.json")
+            measured.write_text(json.dumps(doc))
+            for m in (2, 1):
+                plan = ptx.load(measured, m, 512, 512)
+                self.assertEqual(plan.bucket_m, m)
+                self.assertIsNone(plan.kernel_id)
+                self.assertTrue((plan(*self.dense_inputs(m, 512, 512)) == 512).all().item())
+                self.assertEqual(plan.kernel_id, f"gemm_{m}x32x128")
+            self.assertEqual(set(plan.tuning_results()["dense"]), {"1x512x512", "2x512x512"})
 
     def test_bucket_manifest_validation(self):
         if self.manifest != ptx.DEFAULT_MANIFEST:
@@ -655,8 +677,17 @@ class TestPTX(unittest.TestCase):
         ptx.set_autotune("fast")
         with tempfile.TemporaryDirectory() as tmp:
             base = self.manifest.parent
-            for folder in (base, base.parent / "act_quant_nvfp4"):
-                (Path(tmp) / folder.name).symlink_to(folder, target_is_directory=True)
+            (Path(tmp) / base.name).symlink_to(base, target_is_directory=True)
+            # Exercise the tuner even when the bundled profile covers these widths.
+            quant = base.parent / "act_quant_nvfp4"
+            bundle = Path(tmp) / quant.name
+            bundle.mkdir()
+            for src in quant.glob("*.ptx"):
+                (bundle / src.name).symlink_to(src)
+            doc = json.loads((quant / "manifest.json").read_text())
+            for profile in doc["dispatch_profiles"]:
+                profile["autotuned_shapes"] = {}
+            (bundle / "manifest.json").write_text(json.dumps(doc))
             path = Path(tmp) / base.name / self.manifest.name
             l2 = torch.cuda.get_device_properties(0).L2_cache_size
             k = 8192
@@ -664,14 +695,16 @@ class TestPTX(unittest.TestCase):
             full = (l2 + row_bytes - 1) // row_bytes
             x = torch.ones((full + 1, k), dtype=torch.bfloat16, device="cuda")
             meta = torch.ones(1, device="cuda")
-            for m in (1029, 1103, full - 1, full, full + 1):
+            static_row = row_bytes + k // 2 + k // 16
+            static_full = (l2 + static_row - 1) // static_row
+            for m in (1029, 1103, static_full - 1, static_full, full - 1, full, full + 1):
                 plan = ptx.load(path, m, 512, k)
                 for scale in (None, meta):
                     packed, _, _ = plan.quantize(x[:m], scale)
                     self.assertEqual(tuple(packed.shape), (m, k // 2))
             rows = plan.tuning_results()["activation_quant"]
-            # Only dynamic scaling needs separate winners once X fills L2.
-            for dynamic, expected in ((0, {1536, 2048}), (1, {1536, 2048, full})):
+            # Cold-only timings must not decide the winner for cache-resident inputs.
+            for dynamic, expected in ((0, {1536, 2048, static_full}), (1, {1536, 2048, full})):
                 matched = {r["bucket_m"]: r for key, r in rows.items()
                            if key.endswith(f"x0x{dynamic}x0x1")}
                 self.assertEqual(set(matched), expected)
@@ -680,6 +713,21 @@ class TestPTX(unittest.TestCase):
                     copies = (r["layers"] - 1) * r["measured_m"] * row_bytes
                     self.assertEqual(r["eviction_bytes"] + copies, l2)
                     self.assertLessEqual(copies, l2 // (8 if dynamic else 4))
+                    reuse = not dynamic and copies + r["measured_m"] * static_row < l2
+                    self.assertEqual(r["replays"], 2 if reuse else 1)
+
+            # The Gemma 4 down projection produces a 44 MiB BF16 activation.
+            plan = ptx.load(path, 8192, 512, 2816)
+            source = x.flatten()[:8192 * 2816].view(8192, 2816)
+            for mode in ("fast", "max"):
+                ptx.set_autotune(mode)
+                plan.quantize(source, meta)
+                stats = plan.tuning_results()["activation_quant"]
+                row = stats["2048x2816x2816x0x0x0x1"]
+                self.assertEqual((row["mode"], row["layers"], row["replays"]), (mode, 1, 2))
+                self.assertEqual(len(row["median_us"]), 3)
+                plan.quantize(source, meta)
+                self.assertEqual(plan.tuning_results()["activation_quant"], stats)
 
     def test_lazy_activation_module(self):
         if self.manifest != ptx.DEFAULT_MANIFEST:
@@ -812,6 +860,7 @@ class TestPTX(unittest.TestCase):
             # Non-numeric annotations are cold. Leave their complete array to
             # JSON parsing, even when an inner array ends before a string.
             manifest["variants"][0]["validated_shapes"] = [[1, 256, 256], "annotation]"]
+            manifest["dispatch_profiles"][0]["autotuned_shapes"] = {"1x8192x8192": "gemv_1x16x128_v1.ptx"}
             path = Path(tmp) / "audit.json"
             path.write_text(json.dumps(manifest))
             self.assertEqual(ptx.load(path, 1, 8192, 8192).kernel_id, "gemv_1x16x128_v1")
@@ -918,6 +967,18 @@ class TestPTX(unittest.TestCase):
             result = ptx.load(path, m, n, k)(a, b, sa, sb, alpha)
             self.assertTrue(torch.all(result == k).item())
 
+        # Nonuniform output catches swapped or missing 32-column strips.
+        a.random_(0, 2).add_(1).mul_(0x22)
+        b.random_(0, 2).add_(1).mul_(0x22)
+        reference = ptx.load(self.manifest.with_name("gemm_32x64x128.ptx"), m, n, k)(a, b, sa, sb, alpha)
+        for v in json.loads(self.manifest.read_text())["variants"]:
+            path = self.manifest.with_name(v["file"])
+            header = json.loads(path.read_bytes().split(b"\n", 1)[0].removeprefix(b"// gemlite_ptx "))
+            if header["launch"]["tensor_maps"]:
+                with self.subTest(kernel=path.name):
+                    result = ptx.load(path, m, n, k)(a, b, sa, sb, alpha)
+                    self.assertTrue(torch.equal(result, reference))
+
     def test_native_abi_validation(self):
         if self.manifest != ptx.DEFAULT_MANIFEST:
             self.skipTest("Requires the bundled NVFP4 ABI")
@@ -944,6 +1005,20 @@ class TestPTX(unittest.TestCase):
                 else:
                     with self.assertRaises(RuntimeError):
                         ptx.load(dest, 8, 1280, 8192)
+
+        src = self.manifest.with_name("gemm_128x256x128_v3.ptx")
+        line, body = src.read_bytes().split(b"\n", 1)
+        for output_map in (
+            ["c"], ["c", "32", 64, 64], ["c", 32.0, 64, 64],
+            ["c", 32, 64, 128], ["c", 64, 64, 64], ["c", 128, 64, 256],
+        ):
+            with self.subTest(output_map=output_map), tempfile.TemporaryDirectory() as tmp:
+                h = json.loads(line.removeprefix(b"// gemlite_ptx "))
+                h["launch"]["tensor_maps"][-1] = output_map
+                dest = Path(tmp) / src.name
+                dest.write_bytes(b"// gemlite_ptx " + json.dumps(h).encode() + b"\n" + body)
+                with self.assertRaisesRegex(RuntimeError, "tensor map"):
+                    ptx.load(dest, 128, 512, 512)
 
     def test_driver_is_metadata(self):
         self.addCleanup(ptx.set_autotune, ptx._autotune)
@@ -985,10 +1060,12 @@ class TestPTX(unittest.TestCase):
         if self.manifest != ptx.DEFAULT_MANIFEST:
             self.skipTest("Requires the bundled routing profile")
         manifest = json.loads(self.manifest.read_text())
-        profile = manifest["dispatch_profiles"][0]
+        # Exercise profile rules without any exact override from the bundled cache.
+        profile = dict(manifest["dispatch_profiles"][0], autotuned_shapes={})
         with tempfile.TemporaryDirectory() as tmp:
             for path in self.manifest.parent.glob("*.ptx"):
                 (Path(tmp) / path.name).symlink_to(path)
+
             def load(name, profiles):
                 path = Path(tmp) / (name + ".json")
                 path.write_text(json.dumps(dict(manifest, dispatch_profiles=profiles)))
@@ -1100,6 +1177,8 @@ class TestPTX(unittest.TestCase):
                     ptx.load(snapshot(str(i), dict(profile, autotuned_shapes=bad)), 1, 4608, 6656)
 
     def test_explicit_file_and_corruption(self):
+        self.addCleanup(ptx.set_autotune, ptx._autotune)
+        ptx.set_autotune(None)
         plan = ptx.load(self.manifest, 4096, 8192, 8192)
         path = self.manifest.with_name(plan.kernel_id + ".ptx")
         direct = ptx.load(path, 4096, 8192, 8192)
@@ -1179,6 +1258,87 @@ class TestPTX(unittest.TestCase):
         bad["metadata"][12] = -1
         with self.assertRaisesRegex(ValueError, "Unknown GemLite PTX"):
             gemlite.GemLiteLinear().load_state_dict(bad)
+
+    @torch.no_grad()
+    def test_ptx_logical_k(self):
+        if self.manifest != ptx.DEFAULT_MANIFEST:
+            self.skipTest("Requires bundled NVFP4 kernels")
+        gemlite.set_backend("ptx")
+        helper = A4W4_NVFP_dynamic(dtype=torch.bfloat16)
+        n = 2816
+        for k, physical in ((704, 768), (2112, 2304)):
+            w = torch.randint(256, (n, k // 2), dtype=torch.uint8, device="cuda")
+            sw = torch.randint(38, 75, (n, k // 16), dtype=torch.uint8, device="cuda")
+            indices = torch.stack((w & 15, w >> 4), -1).flatten(1)
+            pad = physical - k
+            for calibrated in (False, True):
+                args = dict(meta_scale=torch.tensor(256.),
+                            input_scale=torch.tensor([1. / 256]) if calibrated else None)
+                layer = helper.from_packed_weights(w, scales=sw, **args)
+                unpacked = helper.from_weights(indices, scales=sw.view(torch.float8_e4m3fn), **args)
+                ref = helper.from_packed_weights(
+                    torch.nn.functional.pad(w, (0, pad // 2)),
+                    scales=torch.nn.functional.pad(sw, (0, pad // 16), value=0x38), **args)
+                self.assertEqual(layer.get_meta_args()[13:], [n, physical, k])
+                self.assertEqual(layer.orig_shape.tolist(), [n, k])
+                for packed in (layer, unpacked):
+                    self.assertTrue(torch.equal(packed.W_q, ref.W_q))
+                    self.assertTrue(torch.equal(packed.scales.view(torch.uint8), ref.scales.view(torch.uint8)))
+                    self.assertEqual(packed.W_q.untyped_storage().nbytes(), n * physical // 2)
+                    self.assertEqual(packed.scales.untyped_storage().nbytes(), n * physical // 16)
+                restored = gemlite.GemLiteLinear()
+                restored.load_state_dict(layer.state_dict())
+                self.assertEqual(restored.in_features, k)
+                for m, activation in ((1, "none"), (16, "gelu_tanh_and_mul")):
+                    layer.pre_activation = ref.pre_activation = restored.pre_activation = activation
+                    parts = 1 if activation == "none" else 2
+                    x = torch.randn((m, parts * k), device="cuda", dtype=torch.bfloat16)
+                    padded = torch.cat([torch.nn.functional.pad(t, (0, pad)) for t in x.chunk(parts, -1)], -1)
+                    expected = ref(padded)
+                    with patch.object(torch.nn.functional, "pad", side_effect=AssertionError("forward pad")):
+                        self.assertTrue(torch.equal(layer(x), expected))
+                        self.assertTrue(torch.equal(restored(x), expected))
+                    # A different logical width can have the same rounded K.
+                    with self.assertRaisesRegex(ValueError, "logical weight width"):
+                        layer(x[:, :parts * (k - 32)])
+                state = layer.state_dict()
+                state["metadata"] = state["metadata"].clone()
+                state["metadata"][15] -= 64
+                with self.assertRaisesRegex(ValueError, "logical width"):
+                    restored.load_state_dict(state)
+                truncated = layer.state_dict()
+                truncated["metadata"] = truncated["metadata"][:15]
+                with self.assertRaisesRegex(ValueError, "logical width"):
+                    restored.load_state_dict(truncated)
+
+        # Reject incomplete scale groups before nibble packing or padding.
+        for bad_k, packed in ((703, False), (702, True), (0, True)):
+            with self.subTest(k=bad_k, packed=packed), patch.object(layer, "in_features", bad_k):
+                weights = w[:, :bad_k // 2] if packed else indices[:, :bad_k]
+                with self.assertRaisesRegex(ValueError, "positive multiple of 16"):
+                    layer.pack_ptx(weights, sw[:, :bad_k // 16], zeros=None, packed=packed)
+
+    @torch.no_grad()
+    def test_padded_ptx_graph(self):
+        if self.manifest != ptx.DEFAULT_MANIFEST:
+            self.skipTest("Requires bundled NVFP4 kernels")
+        gemlite.set_backend("ptx")
+        with torch.cuda.stream(torch.cuda.Stream()):
+            linear = torch.nn.Linear(704, 512, bias=True, device="cuda", dtype=torch.bfloat16)
+            layer = A4W4_NVFP_dynamic(dtype=torch.bfloat16).from_linear(linear, del_orig=False)
+            self.assertEqual(layer.in_features, 704)
+            x = torch.randn((2, 8, 704), device="cuda", dtype=torch.bfloat16)
+            expected = layer(x)
+            self.assertEqual(tuple(expected.shape), (2, 8, 512))
+            torch.compiler.reset()
+            compiled = torch.compile(layer, backend="eager", fullgraph=True)
+            self.assertTrue(torch.equal(compiled(x), expected))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+                captured = layer(x)
+            x.normal_()
+            graph.replay()
+            self.assertTrue(torch.equal(captured, layer(x)))
 
     def test_layout_selection_precedes_kernel_selection(self):
         if self.manifest != ptx.DEFAULT_MANIFEST:

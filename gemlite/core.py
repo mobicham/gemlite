@@ -280,10 +280,10 @@ def forward_functional(
 ) -> Tensor:
     
     # The original 12 fields describe Triton weights. PTX stores its layout
-    # ID and physical N,K separately from the shape of the tiled storage.
-    if len(meta_args) not in (12, 15):
+    # ID and physical N,K. Padded PTX layers also carry the logical input K.
+    if len(meta_args) not in (12, 15, 16):
         raise ValueError("Invalid GemLite weight metadata")
-    is_ptx = len(meta_args) == 15
+    is_ptx = len(meta_args) in (15, 16)
     if is_ptx != (_PTX_SOURCE is not None):
         raise ValueError("Backend and weight layout differ. Select the backend before packing or reload matching weights")
     data_contiguous = bool(meta_args[11])
@@ -317,8 +317,12 @@ def forward_functional(
     # The quantizer reads the logical width and writes zeros up to the packed K.
     # In particular, the up projection starts at width, before any padding.
     output_width = None
-    if pre_activation != "none" or (meta_args[0] and width % GemLiteLinearTriton.MIN_SIZE):
-        packed_k = meta_args[14] if is_ptx else tensor_args[0].shape[0] * meta_args[4]
+    if is_ptx:
+        # The last field is the logical K for both aligned and padded layers.
+        if width != meta_args[-1]:
+            raise ValueError("PTX activation width does not match the logical weight width")
+    elif pre_activation != "none" or (meta_args[0] and width % GemLiteLinearTriton.MIN_SIZE):
+        packed_k = tensor_args[0].shape[0] * meta_args[4]
         if packed_k != width:
             if not (scaled_activations and is_mx_dtype(input_dtype)
                     and 0 < packed_k - width < GemLiteLinearTriton.MIN_SIZE):
@@ -333,8 +337,6 @@ def forward_functional(
             raise ValueError("PTX requires a dense NVFP4 GEMM with BF16 output and FP32 accumulation")
         from .ptx import _cached_plan
         packed_width = meta_args[14]
-        if packed_width != (output_width if output_width is not None else width):
-            raise ValueError("PTX activation and packed weight widths differ")
         # set_backend resolved the path and x supplies a concrete CUDA device.
         if not x.is_cuda or not all(0 < dim < 2**31 for dim in (batch_size, out_features, packed_width)):
             raise ValueError("Expected CUDA input and positive int32 PTX dimensions")
@@ -423,7 +425,7 @@ def forward_functional_fake(
     matmul_type: int = -1,
     pre_activation: str = "none",
 ) -> Tensor:
-    out_features = meta_args[13] if len(meta_args) == 15 else tensor_args[0].shape[1]
+    out_features = meta_args[13] if len(meta_args) in (15, 16) else tensor_args[0].shape[1]
     return torch.empty(x.shape[:-1] + (out_features,), device=x.device, dtype=x.dtype)
 
 #######################################################################################################################
@@ -614,9 +616,13 @@ class GemLiteLinearTriton(torch.nn.Module):
 
         metadata_list = metadata.tolist()
         orig_shape_t = tuple(orig_shape.tolist())
-        if len(metadata_list) not in (12, 15):
+        if len(metadata_list) not in (12, 15, 16):
             raise ValueError("Invalid GemLite checkpoint metadata")
-        ptx_meta = tuple(metadata_list[12:])
+        if len(metadata_list) == 16 and metadata_list[15] != orig_shape_t[1]:
+            raise ValueError("PTX checkpoint logical width mismatch")
+        if len(metadata_list) == 15 and metadata_list[14] - orig_shape_t[1] >= self.MIN_SIZE:
+            raise ValueError("Missing PTX checkpoint logical width")
+        ptx_meta = tuple(metadata_list[12:15])
         if ptx_meta:
             from .ptx.packing import validate_checkpoint
             validate_checkpoint(ptx_meta, W_q, scales, *orig_shape_t)
@@ -1009,6 +1015,9 @@ class GemLiteLinearTriton(torch.nn.Module):
         return args
 
     def get_meta_args(self):
+        ptx_meta = self._ptx_meta
+        if ptx_meta and ptx_meta[2] != self.in_features:
+            ptx_meta = (*ptx_meta, self.in_features)
         return [int(self.scaled_activations),
                 self.W_nbits,
                 self.group_size,
@@ -1021,7 +1030,7 @@ class GemLiteLinearTriton(torch.nn.Module):
                 self.channel_scale_mode,
                 self.W_group_mode,
                 int(self.data_contiguous),
-                *self._ptx_meta,
+                *ptx_meta,
                 ]
 
     # #Main manual call

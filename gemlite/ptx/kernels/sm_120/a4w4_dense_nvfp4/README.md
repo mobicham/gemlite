@@ -1,7 +1,7 @@
 # A4W4 dense NVFP4 on SM120
 
 [manifest.json](manifest.json) selects a kernel for prequantized activations and W64 packed weights.
-All kernels accumulate in FP32, apply alpha and write BF16. Each file includes the same W64 weight packer.
+All kernels accumulate in FP32, apply alpha and write BF16. Each file includes the same W64 weight packer. The six TMA kernels write 32 BF16 columns per store row with a 64-byte swizzle.
 
 Names give the algorithm and block tile in `M×N×K` order. A suffix distinguishes implementations of the same tile.
 GEMV uses integer dot products on unpacked values. GEMM uses block-scaled FP4 Tensor Core instructions.

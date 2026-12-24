@@ -60,12 +60,17 @@ PACKERS = {
 _BY_ID = {packer.id: packer for packer in PACKERS.values()}
 
 
+def _packed_width(k):
+    # The dense NVFP4 ABI requires 16-byte rows of E4M3 scales (K / 16).
+    return (k + 255) // 256 * 256
+
+
 def validate_checkpoint(meta, weights, scales, n, k):
     layout_id, packed_n, packed_k = meta
     if layout_id not in _BY_ID:
         raise ValueError(f"Unknown GemLite PTX weight layout ID {layout_id}")
-    if (min(n, k) <= 0 or packed_n != n or not 0 <= packed_k - k < 32
-            or packed_k % 256 or packed_n * packed_k >= 2**31):
+    if (min(n, k) <= 0 or packed_n != n or packed_k != _packed_width(k)
+            or packed_n * packed_k >= 2**31):
         raise ValueError("PTX checkpoint dimensions disagree with the packed weight layout")
     if scales is None or scales.device != weights.device:
         raise ValueError("PTX checkpoint needs weight scales on the same device as the weights")
@@ -94,6 +99,8 @@ def pack_layer(layer, source, weight, scales, zeros, bias, *, packed):
         raise ValueError("PTX packing requires dense NVFP4 with BF16 output and FP32 accumulation")
 
     n, k = layer.out_features, layer.in_features
+    if k <= 0 or k % layer.group_size:
+        raise ValueError("PTX NVFP4 packing requires K to be a positive multiple of 16")
     if weight.dtype != torch.uint8 or weight.shape != (n, k // 2 if packed else k):
         raise ValueError("Expected uint8 NVFP4 weights with shape [N, K/2] packed or [N, K] unpacked")
     if scales is None or scales.shape != (n, k // 16) or scales.dtype not in (
@@ -103,9 +110,14 @@ def pack_layer(layer, source, weight, scales, zeros, bias, *, packed):
     if not weight.is_cuda or weight.device != scales.device:
         raise ValueError("Pack PTX weights and scales on the same CUDA device")
 
-    plan = _load_packer(source, n, k, weight.device)
+    packed_k = _packed_width(k)
+    plan = _load_packer(source, n, packed_k, weight.device)
     if not packed:
         weight = weight[:, ::2] | (weight[:, 1::2] << 4)
+    if packed_k != k:
+        # Pad the nibble-packed rows only at load time. 0x38 is E4M3 1.0.
+        weight = torch.nn.functional.pad(weight, (0, (packed_k - k) // 2))
+        scales = torch.nn.functional.pad(scales.view(torch.uint8), (0, (packed_k - k) // 16), value=0x38)
     b = weight.contiguous().T
     sb = scales.view(torch.float8_e4m3fn).T.contiguous().T
     weights, weight_scales = prepare_weights(plan, b, sb)
@@ -120,7 +132,7 @@ def pack_layer(layer, source, weight, scales, zeros, bias, *, packed):
     layer.meta_dtype = TORCH_TO_DTYPE[weight_scales.dtype]
     layer.meta_is_channelwise = False
     layer.data_contiguous = weights.is_contiguous()
-    layer._ptx_meta = (plan.packer.id, n, k)
+    layer._ptx_meta = (plan.packer.id, n, packed_k)
     zeros = weights.new_empty((1, 0), dtype=torch.int32)
     return layer._register_packed_state(weights, weight_scales, zeros, bias)
 

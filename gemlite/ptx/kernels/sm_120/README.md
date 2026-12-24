@@ -79,7 +79,7 @@ These five files use an eight-slot shared-memory ring. Threads issue 16-byte `cp
 
 ## Larger tiles with bulk transfers
 
-These six files use the Tensor Memory Accelerator (TMA) for A, its scales and C. W64 weights arrive via contiguous bulk copies. Each activation-scale transfer covers 256 K values, shared by two K128 iterations. Tensor map bounds handle partial M tiles. The stage count below counts input buffers, independent of how many iterations are unrolled at `$K`.
+These six files use the Tensor Memory Accelerator (TMA) for A, its scales and C. W64 weights arrive via contiguous bulk copies. Each activation-scale transfer covers 256 K values, shared by two K128 iterations. Output stores cover 32 consecutive BF16 columns at a time with a 64-byte shared-memory swizzle. This reduces the latency of subsequent memory reads in a multi-layer graph. Tensor map bounds handle partial M tiles. The stage count below counts input buffers, independent of how many iterations are unrolled at `$K`.
 
 ### Compute warps also issue copies
 
@@ -103,7 +103,7 @@ Thread 256 issues copies and threads 0–255 execute the MMA path. The 128 × 12
 
 The persistent kernels start with a 168-register limit. The producer warpgroup releases registers down to 40 per thread and the two consumer warpgroups increase to 232. A stage holds 8,192 bytes of A, 16,384 bytes of W and 2,048 bytes of weight scales. Three stages, two activation-scale buffers and barriers use 84,096 bytes. The epilogue starts at offset 84,992 for swizzle alignment. Two 8 KiB buffers bring total dynamic shared memory to 101,376 bytes.
 
-The producer waits for the free-stage barrier and executes the async proxy fence before reusing the input stage. The consumers signal after the last shared-memory reads. The K ring continues across tiles and the scale buffers swap on odd K256 counts. Each pair of compute warps writes a 64 × 64 output strip. Thread 0 alternates TMA stores between the two buffers. The final store can overlap the next tile's computation.
+The producer waits for the free-stage barrier and executes the async proxy fence before reusing the input stage. The consumers signal after the last shared-memory reads. The K ring continues across tiles and the scale buffers swap on odd K256 counts. Each pair of compute warps writes two adjacent 64 × 32 strips into one 8 KiB buffer. Thread 0 issues both TMA stores as a group and alternates buffers. The final store can overlap the next tile's computation.
 
 ## How a Glimmer layer gets a kernel
 
@@ -114,8 +114,7 @@ With `set_autotune(None)`, the loader uses exact winners first. On a miss it che
 | M | Gate/up, K=6656 and N=39936 |
 |---:|---|
 | 128 | `gemm_128x128x128_v1` |
-| 160, 192, 256, 257 | `gemm_128x256x128_v2` |
-| 320, 384 | `gemm_128x128x128_v2` |
+| 160, 192, 256, 384 | `gemm_128x256x128_v2` |
 
 A common grid size does not guarantee the same timing for partial M tiles. See the [loader guide](../../README.md) for measurement, packing and binding details.
 
@@ -134,7 +133,7 @@ The persistent grid uses up to 188 CTAs on the RTX PRO 6000 server. At M=8192, g
 | 16384 | Gate/up | 5854.7 | 5714.1 | 5760.0 | 5796.4 |
 | 16384 | Down | 2834.6 | 2808.4 | 2818.2 | 2795.6 |
 
-The benchmark used synthetic prequantized inputs with Glimmer TP1 dimensions (K=6656, N=39936 for gate/up and K=19968, N=6656 for down). Each CUDA graph contained 16 independent layers. Times are medians of two per-card medians, each from 21 interleaved samples after warmup. FlashInfer 0.7.7 tactics 24, 25, 26 and 27 were retested after screening all tactics at M=8192. Activation quantization and packing were excluded. These small differences are hardware- and driver-specific.
+These historical timings predate the 32-column output stores. The benchmark used synthetic prequantized inputs with Glimmer TP1 dimensions (K=6656, N=39936 for gate/up and K=19968, N=6656 for down). Each CUDA graph contained 16 independent layers. Times are medians of two per-card medians, each from 21 interleaved samples after warmup. FlashInfer 0.7.7 tactics 24, 25, 26 and 27 were retested after screening all tactics at M=8192. Activation quantization and packing were excluded. These small differences are hardware- and driver-specific.
 
 ## Native activation quantization
 

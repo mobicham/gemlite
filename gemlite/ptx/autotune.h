@@ -233,6 +233,7 @@ struct Inputs {
     size_t scale_bytes, other_bytes;
     size_t max_copy_bytes = SIZE_MAX;  // The remainder is reserved for read-only eviction.
 
+    bool measure_reuse = false;
     size_t scale_offset() const { return ((data & 15) + bytes + 15) & ~size_t(15); }
     size_t stride() const { return scale_offset() + ((scale_bytes + 15) & ~size_t(15)); }
     bool streaming(size_t cache) const { return bytes + scale_bytes + other_bytes >= 2*cache; }
@@ -366,6 +367,10 @@ struct Tuner {
             }
         }
         const size_t layers = inputs.size();
+        // Include one warm pass when the operation can consume recently
+        // produced data. Both passes share the same buffers and event pair.
+        const size_t footprint = used + in.stride() + in.other_bytes;
+        const unsigned replays = in.measure_reuse && footprint < size_t(cache.bytes) ? 2 : 1;
         std::vector<Graph> graphs(count);
         for (size_t i = 0; i < count; ++i) capture(graphs[i], i);
         std::vector<size_t> order(count);
@@ -385,7 +390,8 @@ struct Tuner {
                     sample.index = order[j];
                     clear();
                     check(cuEventRecord(sample.start.value, stream));
-                    check(cuGraphLaunch(graphs[sample.index].exec, stream));
+                    for (unsigned pass = 0; pass < replays; ++pass)
+                        check(cuGraphLaunch(graphs[sample.index].exec, stream));
                     check(cuEventRecord(sample.stop.value, stream));
                 }
             }
@@ -393,7 +399,7 @@ struct Tuner {
             // A single score per candidate, computed only from this stage.
             std::vector<std::vector<float>> samples(count);
             for (const auto& sample : batch)
-                samples[sample.index].push_back(elapsed(sample.start, sample.stop)/layers);
+                samples[sample.index].push_back(elapsed(sample.start, sample.stop)/(layers * replays));
             for (size_t i : order) {
                 medians[i] = median(std::move(samples[i]));
                 counts[i] += rounds;
@@ -427,7 +433,7 @@ struct Tuner {
             {"file", names[best]}, {"median_us", times}, {"trials", counts[best]},
             {"mode", exhaustive ? "max" : "fast"}, {"samples", samples_per_file},
             {"pilot", names[pilot_index]}, {"warmup", warmup},
-            {"layers", layers}, {"replays", 1},
+            {"layers", layers}, {"replays", replays},
             {"l2_bytes", options->l2_bytes}, {"eviction_bytes", cache.bytes-used}
         };
         return best;

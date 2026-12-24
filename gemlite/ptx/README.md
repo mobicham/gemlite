@@ -49,13 +49,13 @@ and call `glptx_load_quantizer`. Older schema-1 manifests with inline activation
 
 See the [SM120 kernel algorithms](kernels/sm_120/README.md) for the work assigned to each warp, the Glimmer dispatch table and comparisons with CUTLASS scheduling.
 
-`kernels/sm_120/a4w4_dense_nvfp4/manifest.json` targets NVIDIA RTX PRO 6000 Blackwell Server Edition (188 SMs) and was measured on Linux driver 580.95.05. A driver update can change which kernel is fastest. Retune when useful. Keep one profile per GPU, SM count, target, kernel type, operation and layout. The decode and prefill kernels implement dense NVFP4 projections with FP32 accumulation and BF16 output. The bundled layout accepts arbitrary positive M including partial tiles, N divisible by 64, and K divisible by 256. The selected kernel must also divide N and K into whole tiles. Each pairwise product of M, N and K must fit in a signed 32-bit index.
+`kernels/sm_120/a4w4_dense_nvfp4/manifest.json` targets NVIDIA RTX PRO 6000 Blackwell Server Edition (188 SMs) and was measured on Linux driver 580.95.05. A driver update can change which kernel is fastest. Retune when useful. Keep one profile per GPU, SM count, target, kernel type, operation and layout. The decode and prefill kernels implement dense NVFP4 projections with FP32 accumulation and BF16 output. The native kernels accept arbitrary positive M including partial tiles, N divisible by 64, and physical K divisible by 256. The GemLite linear layer supports logical K divisible by 64 by rounding the packed width up during conversion. The selected kernel must also divide N and K into whole tiles. Each pairwise product of M, N and K must fit in a signed 32-bit index.
 
 ### Offline shape catalog
 
 [`helper/shapes.json`](helper/shapes.json) lists logical **[K, N]** targets by model, tensor parallel degree and projection. Each pair is the input and output width of one local linear. Fused projections and their individual components can both appear. The Gemma 4 entries include sliding and full attention, tied K/V and expanded QKV forms, shared-KV query-only paths, dense and expert MLPs, and auxiliary linear layers where present. These are dimensions for testing across backends. A model entry makes no claim about its original weight format.
 
-Run `python -m gemlite.ptx.helper.shapes` to print all unique K,N pairs. Use `--model "Gemma 4 E2B"` to select one entry. Offline tools can call `gemlite.ptx.helper.shapes.reference_shapes()` for the same keys with their model and projection references. Combine these dimensions with the M values and alignment requirements for the backend being tuned. For example the 26B-A4B expert down projection has logical K=704. A run padded to K=768 measures that physical width only. Keep the logical pair in the catalog. The loader never reads this catalog.
+Run `python -m gemlite.ptx.helper.shapes` to print all unique K,N pairs. Use `--model "Gemma 4 E2B"` to select one entry. Offline tools can call `gemlite.ptx.helper.shapes.reference_shapes()` for the same keys with their model and projection references. Combine these dimensions with the M values and alignment requirements for the backend being tuned. For example the Gemma 4 26B-A4B expert down projection has logical K=704 and uses physical K=768. Report both widths and use logical K to compare useful FLOPs. Keep the logical pair in the catalog. The loader never reads this catalog.
 
 ### Selecting a kernel
 
@@ -98,7 +98,7 @@ For example, M=1,029 and M=1,103 use bucket 1,536 for both bundled operations on
 
 `plan.bucket_m` and `glptx_bucket_m(plan)` expose the dense lookup size. Tuning reports use the bucket as the first dimension of each key. Each record also gives `bucket_m` and `measured_m`, the actual row count timed. Only promote a result to a verified manifest entry after checking the intended shape. Graph capture still needs a warmup at the actual size to materialize its launch parameters.
 
-For dynamic quantization the activation manifest can enable `split_at_l2`. The maximum reduction and packing passes read the same input. When a bucket spans the GPU's L2 capacity, the loader keeps separate choices on either side. It limits the lookup key to the last row count below L2 or raises it to the first count that fills L2, as appropriate. It uses the actual input stride, including both halves of a gated activation. Explicit `autotuned_shapes` matches still take priority. Static scaling retains the listed bounds.
+With `split_at_l2`, activation buckets keep separate winners for working sets below and at or above the device L2 size. For dynamic scaling the working set is X, which packing rereads after the maximum reduction. For static scaling it includes X, packed output and scales. Both use the actual stride, including both halves of a gated activation. A bucket crossing the boundary uses the last row count that fits or the first that exceeds the budget. Exact `autotuned_shapes` entries still take priority.
 
 ### Candidate selection and measurement
 
@@ -110,9 +110,11 @@ Set the policy **before resolving** a plan. On an uncached dense shape the loade
 
 The [shared tuner](autotune.h) uses the eligible offline GEMM choice or the quantizer's `default_file` as the pilot. If the shortlist lacks that choice, the first eligible file is the pilot. On the first measurement per GPU and after two seconds without tuning, the pilot primes clocks with roughly 5 ms of work. Each stage shuffles candidates and reverses the order on the next round. Only the last stage's medians decide between finalists. Each dynamic activation trial includes scratch initialization and reduction.
 
-For a pilot below 50 µs the tuner captures a batch of distinct inputs. When more than 64 inputs fit, it times a 64-input pilot and grows the batch if needed to target 128 µs. Each event pair times one graph launch, even if capacity limits the window. Dense calls rotate packed weights and weight scales while sharing A and its scales. Activation quantization rotates inputs. Timings are per operation and exclude replication, graph setup, eviction and JIT.
+For a pilot below 50 µs the tuner captures a batch of distinct inputs. When more than 64 inputs fit, it times a 64-input pilot and grows the batch if needed to target 128 µs. Dense calls rotate packed weights and weight scales while sharing A and its scales. Activation quantization rotates inputs. Timings exclude replication, graph setup, eviction and JIT.
 
-Input copies and cache eviction share one temporary buffer of the GPU's reported L2 size (256 MiB only if the query fails or returns a nonpositive size). The reader sweeps the unused part before a timed sample. To reduce carryover between candidates, activation copies use at most one quarter of L2 for static scaling and one eighth for dynamic scaling. If a copy would exceed this budget, the graph runs once on the original input after a full sweep. Dense GEMM then reads A and its scales even when copies fill the whole buffer. Tuners with a common CUDA context share the reader module. When an operation's input and output footprint reaches twice L2, the tuner skips the allocation and sweep. The Python frontend uses PyTorch's caching allocator. The standalone C API uses stream-ordered allocation unless the caller installs callbacks. The tuner serializes timing per GPU and synchronizes only the caller's stream.
+Static activation quantization times two passes per sample when the input batch and packed output with scales fit in L2. The first follows the cache sweep. The second reuses the same inputs to model activations just written by the preceding operation. Both passes share an event pair and the score is elapsed time divided by `layers × replays`. Large static inputs, dynamic quantization and dense GEMM use one pass. These extra launches occur only while tuning a miss.
+
+Input copies and cache eviction share one temporary buffer of the GPU's reported L2 size (256 MiB only if the query fails or returns a nonpositive size). The reader sweeps the unused part before a timed sample. To reduce carryover between candidates, activation copies use at most one quarter of L2 for static scaling and one eighth for dynamic scaling. If a copy would exceed this budget, the graph contains just the original input. Dense GEMM then reads A and its scales even when copies fill the whole buffer. Tuners with a common CUDA context share the reader module. When an operation's input and output footprint reaches twice L2, the tuner skips the allocation and sweep. The Python frontend uses PyTorch's caching allocator. The standalone C API uses stream-ordered allocation unless the caller installs callbacks. The tuner serializes timing per GPU and synchronizes only the caller's stream.
 
 `plan.tuning_results()` reports measured misses under `dense` and `activation_quant`. Each record includes the selected `file`, `mode`, per-candidate `median_us` and total `samples` counts, winner's total `trials`, `pilot` filename and `warmup` count, `layers` per graph, `replays` per event pair, `l2_bytes` and `eviction_bytes` swept per sample. Candidates eliminated in screening retain their screen medians. Activation keys encode `M x input_stride x K x mode x dynamic x fused_alpha x aligned16`. The mode is the activation index (0–7) plus 8 for FP16. The last three values are flags. N is irrelevant to quantization.
 
@@ -122,7 +124,9 @@ Keep a dispatch open to share measurements across resolutions. `glptx_tuning_res
 
 To reuse verified results in another process, copy the reviewed shape keys and winning filenames into the matching profile's `autotuned_shapes` in each manifest. Runtime calls never rewrite files.
 
-The SM120 dense profile contains 200 exact shapes. The latest verification covered 14 Glimmer shapes on eight cards and 104 additional projections from Glimmer, Llama 3.1 8B and Gemma 4 31B. The latter used an initial sweep and a check of the finalists on three other GPUs. Recheck entries when changing PTX bodies or GPU profiles. A manifest snapshot lasts until the dispatch handle is closed. To pick up a new file in Python, use a new path or restart the worker.
+The SM120 profiles cover the Glimmer 1.5 30B TP1 benchmark and the non-vision TP1 projections of Gemma 4 31B, 26B-A4B, 12B, E4B and E2B. The dense cache contains 2,091 entries across 26 M buckets. The activation cache contains 924 entries across 11 M buckets for 28 BF16 layouts and three scaling paths.
+
+For Gemma 4 vocabulary heads with N=262,144, M=8,192, 12,288 and 16,384 exceed the signed 32-bit output indexing limit and are excluded. The candidates came from `fast` and `max` sweeps with empty caches. Each entry selects the lowest median latency across eight RTX PRO 6000 GPUs in independent 16-layer CUDA Graph benchmarks. Recheck entries when changing PTX bodies or GPU profiles. A manifest snapshot lasts until the dispatch handle is closed. To pick up a new file in Python, use a new path or restart the worker.
 
 The profile data contains all M,K,N thresholds. The loader checks the launch contract independently, including `fixed_m` on specialized kernels. For another GPU or an operation such as MXFP8, measure and store a separate profile. A different operation also needs its own supported entry point, packing and launch contract. Adding rules alone cannot enable a new format. Existing schema-1 manifests without profiles retain their prior selection behavior.
 
@@ -150,7 +154,7 @@ The PTX header's `launch.abi` selects `dense_nvfp4_v1`. Launch metadata specifie
 | TMA | B, B scales, alpha, M, N, K and maps for A, A scales, C | 512 B |
 | TMA with a weight-scale map | Same scalars and maps for A, A scales, B scales, C | 640 B |
 
-The W64 packer remains available for all three signatures. TMA plans encode map templates once and update addresses on private copies. Legacy exports without an ABI field keep their original signature. Every launch supplies the full declared parameter buffer.
+The W64 packer remains available for all three signatures. TMA plans encode map templates once and update addresses on private copies. The bundled prefill kernels store 32 BF16 columns per row with a 64-byte swizzle. The loader also accepts older maps with 64 BF16 columns and a 128-byte swizzle. Rebuild the native library when updating the kernels. Legacy exports without an ABI field keep their original signature. Every launch supplies the full declared parameter buffer.
 
 ### Small batch split-K
 
@@ -158,7 +162,7 @@ With `set_autotune(None)` at M=4, 8, 16, 24 and 32 the bundled profile can selec
 
 ### Glimmer prefill
 
-The two 128 × 256 kernels use 384 threads, a producer warpgroup and two compute warpgroups. Each CTA advances through its assigned output tiles by the grid size. `launch.persistent` and `launch.scheduler = "grid_stride"` tell the loader to cap the grid at the device's SM count. The producer continues loading the next tile during the 64 × 64 ping-pong epilogue. Each tile keeps its full K reduction local.
+The two 128 × 256 kernels use 384 threads, a producer warpgroup and two compute warpgroups. Each CTA advances through its assigned output tiles by the grid size. `launch.persistent` and `launch.scheduler = "grid_stride"` tell the loader to cap the grid at the device's SM count. The producer continues loading the next tile while two alternating buffers each supply two 64 × 32 output strips. Each tile keeps its full K reduction local.
 
 With autotuning disabled, explicit SM120 rankings cover M through 128. Larger uncached shapes use the calibrated estimate. Both persistent kernels can compete on small grids. Other manifests can still set `fallback_min_blocks_per_sm` per variant.
 
@@ -318,11 +322,19 @@ output = layer(x)
 
 `weight_packed` is a uint8 tensor of shape `[N,K/2]` with two E2M1 values per byte. Supply `weight_scales` as E4M3 values or their byte representation with shape `[N,K/16]`. The helper's `from_weights` also accepts unpacked uint8 E2M1 indices with shape `[N,K]`.
 
-`pack()` dispatches to `pack_triton()` or `pack_ptx()`. The PTX path converts weights and scales once and registers the final storage as `W_q` and `scales`. W64 stores 128 × 64 tiles in contiguous tensors with shapes `[K/128,N/64,4096]` and `[K/128,N/64,512]`. Conversion temporarily needs source and destination storage. Release your own references to the original tensors when they are no longer needed. All M sizes share the layer's storage.
+`pack()` dispatches to `pack_triton()` or `pack_ptx()`. The PTX path converts weights and scales once and registers the final storage as `W_q` and `scales`. W64 stores 128 × 64 tiles in contiguous tensors with shapes `[packed_k/128,N/64,4096]` and `[packed_k/128,N/64,512]`. Conversion temporarily needs source and destination storage. Release your own references to the original tensors when they are no longer needed. All M sizes share the layer's storage.
+
+### Logical and packed K
+
+Use the original K when supplying inputs, weights and scales to the GemLite layer. The NVFP4 packer rounds K up to a multiple of 256 so the activation scale stride remains a multiple of 16 bytes. During conversion it fills the extra weights with E2M1 zeros and their scales with E4M3 ones. The layer retains a single packed copy.
+
+The activation quantizer reads the original input and writes directly to the packed width. For gated activations the second half starts at the logical K. No separate padding kernel runs at inference. A padded dynamic input uses the existing reduction and pack kernels because single-block decode requires matching input and output widths. Aligned layers keep their original paths.
+
+Gemma 4 26B-A4B uses physical K=768 for K=704 and K=2304 for K=2112. Both incur 9.09% more packed weight storage and theoretical GEMM work. The native C API and direct `ptx.load` callers must supply the physical K. Use `layer.get_meta_args()[14]` to retrieve it from a PTX layer.
 
 ### Checkpoints and additional layouts
 
-PTX checkpoints extend the twelve legacy metadata fields with a stable layout ID, N and physical K. The loader restores the packed tensors directly. Use the matching backend when executing a checkpoint. To change layout, repack from the original weights or reload a compatible checkpoint. Changing the backend setting alone leaves existing tensors unchanged.
+PTX checkpoints extend the twelve legacy metadata fields with a stable layout ID, N and physical K. A padded layer appends its logical K as field 16. The loader checks it against `orig_shape` and continues to accept existing 15-field PTX checkpoints. The loader restores the packed tensors directly. Use the matching backend when executing a checkpoint. To change layout, repack from the original weights or reload a compatible checkpoint. Changing the backend setting alone leaves existing tensors unchanged.
 
 Register additional layouts in `packing.py` with a unique ID, conversion routine and storage validator. Use the same layout name in the manifest, PTX header and native loader. Keep the ABI and validation rules in sync. The regular path checks the selected plan's layout against the checkpoint before launching.
 
@@ -339,6 +351,7 @@ Keep bound buffers live until asynchronous work and graph replay have finished. 
 ```python
 from gemlite import ptx
 
+k = layer.get_meta_args()[14]  # Physical K, including any alignment padding
 plan = ptx.load(None, m, n, k)  # Environment override or bundled manifest
 if plan.kernel_id is None:
     plan(a, layer.W_q, a_scales, layer.scales, alpha)

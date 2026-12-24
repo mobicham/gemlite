@@ -623,8 +623,9 @@ struct Contract {
     Abi abi;
     int maps;
     int rows;
-    int cols;
+    int output_rows;
     int sb_rows;
+    int output_cols = 64;  // Legacy TMA exports use a 128-byte BF16 row.
 };
 
 Contract validate(const json& h, const glptx_format& f) {
@@ -681,17 +682,24 @@ Contract validate(const json& h, const glptx_format& f) {
     require(launch.at("params") == expect, "Unexpected native PTX parameters");
     if (maps.empty()) return {Abi::Dense, 0, 0, 0, 0};
     require(maps.size() == 3 || maps.size() == 4, "Invalid NVFP4 map count");
+    for (const auto& item : maps) {
+        require(item.is_array() && item.size() == 4 && item.at(1).is_number_integer() &&
+                    item.at(2).is_number_integer() && item.at(2) > 0 && item.at(2) <= 256 &&
+                    item.at(3).is_number_integer(), "Invalid NVFP4 tensor map");
+    }
     auto rows = [&](size_t i, const char* name, int width, int swizzle) {
         const auto& item = maps.at(i);
-        require(item.size() == 4 && item.at(0) == name && item.at(1) == width &&
-                    item.at(2).is_number_integer() && item.at(2) > 0 && item.at(2) <= 256 &&
-                    item.at(3) == swizzle, "Invalid NVFP4 tensor map");
+        require(item.at(0) == name && item.at(1) == width && item.at(3) == swizzle,
+                "Invalid NVFP4 tensor map");
         return item.at(2).get<int>();
     };
     int a = rows(0, "a", 64, 64);
     require(rows(1, "sa", 16, 0) == a, "Mismatched scale map");
-    return {Abi::Tiled, int(maps.size()), a, rows(maps.size()-1, "c", 64, 128),
-            maps.size() == 4 ? rows(2, "sb", 128, 0) : 0};
+    const auto& width = maps.back().at(1);
+    require(width == 32 || width == 64, "Invalid output tensor map width");
+    const int cols = width.get<int>();
+    return {Abi::Tiled, int(maps.size()), a, rows(maps.size()-1, "c", cols, 2*cols),
+            maps.size() == 4 ? rows(2, "sb", 128, 0) : 0, cols};
 }
 
 struct Module;
@@ -902,8 +910,8 @@ struct Templates {
         if (cfg.sb_rows)
             encode(cfg.maps-2, CU_TENSOR_MAP_DATA_TYPE_UINT8, 128, uint64_t(k/f.group_size)*n/128,
                    128, cfg.sb_rows, CU_TENSOR_MAP_SWIZZLE_NONE);
-        encode(cfg.maps-1, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, n, m, 64, cfg.cols,
-               CU_TENSOR_MAP_SWIZZLE_128B);
+        encode(cfg.maps-1, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, n, m, cfg.output_cols, cfg.output_rows,
+               cfg.output_cols == 32 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_128B);
     }
 };
 
@@ -1783,10 +1791,13 @@ struct glptx_quant {
         if (mode == tune::Mode::Disabled) return primary;
         auto group = key;
         group.m = buckets(key.m);
-        // Dynamic packing rereads X after amax. Keep the two sides of the
-        // cache boundary separate, including above the last listed bucket.
-        if (split_at_l2 && key.dynamic && group.m != key.m) {
-            const int last_fit = (tuner.options->l2_bytes - 1) / sizeof(uint16_t) / key.stride;
+        // Dynamic scaling rereads X after amax. A second static pack
+        // also needs room for the packed output and scales.
+        const size_t input_row = size_t(key.stride) * sizeof(uint16_t);
+        const size_t output_row = key.k/2 + key.k/16;
+        if (split_at_l2 && group.m != key.m) {
+            const auto row_bytes = input_row + (key.dynamic ? 0 : output_row);
+            const int last_fit = (tuner.options->l2_bytes - 1) / row_bytes;
             group.m = key.m <= last_fit ? std::min(group.m, last_fit) : std::max(group.m, last_fit + 1);
         }
         if (group.m != key.m) {
@@ -1804,11 +1815,13 @@ struct glptx_quant {
             k->ensure(stream);
             files.push_back(k->file);
         }
-        const size_t mk = size_t(key.m)*key.k;
         // Keep most of the L2 buffer for eviction. Dynamic scaling can read
         // the input twice (amax and packing), so give copies half the budget.
         const size_t copy_budget = tuner.options->l2_bytes / (key.dynamic ? 8 : 4);
-        tune::Inputs inputs{x, size_t(key.m)*key.stride*2, 0, 0, mk/2 + mk/16, copy_budget};
+        tune::Inputs inputs{x, key.m*input_row, 0, 0, key.m*output_row, copy_budget};
+        // Static packing may read a freshly written activation. Dynamic
+        // scaling already measures the reuse between amax and packing.
+        inputs.measure_reuse = !key.dynamic;
         const size_t best = tuner.measure(group, key.m, files, mode, stream, inputs, pilot,
             [&](size_t i, CUstream capture, CUdeviceptr input, CUdeviceptr) {
                 return launch(*kernels[i], capture, input);
