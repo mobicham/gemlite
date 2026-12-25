@@ -132,15 +132,17 @@ class TestSerializationMX(unittest.TestCase):
 
     def test_calibrated_nvfp4_alpha(self):
         n, k = 128, 256
-        input_scale = torch.tensor(0.17, device=device)
-        weight_scale = torch.tensor(3.1, device=device)
+        # These FP32 scales distinguish the two orders of operations.
+        input_scale = torch.tensor(0.1, device=device)
+        weight_scale = torch.tensor(5.0, device=device)
         layer = A4W4_NVFP_dynamic(device=device, dtype=compute_dtype).from_packed_weights(
             torch.full((n, k // 2), 0x22, device=device, dtype=torch.uint8),
             scales=torch.ones((n, k // 16), device=device).to(torch.float8_e4m3fn),
             meta_scale=weight_scale, input_scale=input_scale,
         )
         multiplier = (1.0 / input_scale).reshape(1)
-        expected = 1.0 / (weight_scale * multiplier)
+        expected = weight_scale.reciprocal() * multiplier.reciprocal()
+        self.assertFalse(torch.equal(expected, 1.0 / (weight_scale * multiplier)))
         self.assertTrue(torch.equal(layer.input_meta_scale, multiplier))
         self.assertTrue(torch.equal(layer.alpha, expected))
         self.assertIn("input_meta_scale", layer.state_dict())

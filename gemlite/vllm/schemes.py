@@ -521,18 +521,31 @@ class GemliteCTW8A8Int8(GemliteCTApplyMixin, CompressedTensorsW8A8Int8):
         )
 
 
+def _attach_mxfp8(layer):
+    w = layer.weight.data
+    scales = _mx_scales(layer)
+    from gemlite import get_backend
+    groups = (w.shape[1] + 31) // 32 if get_backend() == "ptx" else w.shape[1] // 32
+    if w.dtype != torch.float8_e4m3fn or scales.shape != (w.shape[0], groups):
+        raise ValueError(f"Invalid MXFP8 weights {w.dtype} {w.shape} or scales {scales.shape}")
+    helper = A8W8_MXFP_dynamic(device=w.device, dtype=layer.params_dtype, post_scale=False)
+    gl = helper.from_packed_weights(w, scales=scales)
+    _attach(layer, gl, ("weight", "weight_scale"))
+
+
+class GemliteMxFp8LinearMethod(StockWrappedGemliteMethod):
+    """ModelOpt stores E4M3 weights and one E8M0 scale per 32 inputs."""
+
+    def process_weights_after_loading(self, layer):
+        _attach_mxfp8(layer)
+
+
 if CompressedTensorsW8A8Mxfp8 is not None:
     class GemliteCTW8A8Mxfp8(GemliteCTApplyMixin, CompressedTensorsW8A8Mxfp8):
         def process_weights_after_loading(self, layer):
-            w = layer.weight.data
-            scales = _mx_scales(layer)
-            if w.dtype != torch.float8_e4m3fn or scales.shape != (w.shape[0], w.shape[1] // 32):
-                raise ValueError(f"Invalid MXFP8 weights {w.dtype} {w.shape} or scales {scales.shape}")
-            helper = A8W8_MXFP_dynamic(device=w.device, dtype=layer.params_dtype, post_scale=False)
-            gl = helper.from_packed_weights(w, scales=scales)
+            _attach_mxfp8(layer)
             # Drop the loader's unused kernel so vLLM reports the active scheme.
             self.kernel = None
-            _attach(layer, gl, ("weight", "weight_scale"))
 else:
     GemliteCTW8A8Mxfp8 = None
 
@@ -545,8 +558,8 @@ class GemliteCTW4A4Fp4(GemliteCTApplyMixin, CompressedTensorsW4A4Fp4):
     `compressed_tensors_w4a4_nvfp4.py`). Gemlite's A4W4_NVFP_dynamic helper:
       - stores `meta_scale` verbatim (kernel uses it as-is), so we pass CT's
         `weight_global_scale` directly.
-      - stores `1/input_scale` internally (ModelOpt convention), so we pre-
-        invert CT's `input_global_scale` with `_recip_max`.
+      - accepts ModelOpt input scales. CT already stores the quantizer
+        multiplier, so set it directly to avoid a reciprocal round trip.
     """
 
     def process_weights_after_loading(self, layer) -> None:
@@ -556,9 +569,9 @@ class GemliteCTW4A4Fp4(GemliteCTApplyMixin, CompressedTensorsW4A4Fp4):
         ).from_weights(
             weight=w, scales=layer.weight_scale.data,
             meta_scale=_scalar_max_fp32(layer.weight_global_scale),
-            input_scale=_recip_max(layer.input_global_scale),
             packed=True,
         )
+        gl._set_nvfp4_input_scale(_scalar_max_fp32(layer.input_global_scale))
         # Drop the loader's unused kernel so vLLM reports the active scheme.
         self.kernel = None
         _attach(layer, gl, ("weight_packed", "weight_scale",
@@ -611,6 +624,7 @@ class GemliteCTW4A4Mxfp4(GemliteCTApplyMixin, _CompressedTensorsMxfp4Base):
             weight_packed=w, scales=_mx_scales(layer), bias=None,
         )
         _attach(layer, gl, ("weight_packed", "weight_scale"))
+        self.kernel = None
 
 
 class GemliteCTW4A16Mxfp4(GemliteCTApplyMixin, _CompressedTensorsMxfp4Base):

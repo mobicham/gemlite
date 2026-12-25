@@ -79,8 +79,8 @@ def set_backend(backend: str, *, manifest=None) -> None:
             raise ValueError("manifest is only valid with the PTX backend")
         _PTX_SOURCE = None
     elif backend == "ptx":
-        from .ptx import configure
-        _PTX_SOURCE = configure(manifest)
+        from .ptx import configure_sources
+        _PTX_SOURCE = configure_sources(manifest)
     else:
         raise ValueError(f"Unknown GemLite backend {backend!r}, expected 'triton' or 'ptx'")
 
@@ -261,6 +261,9 @@ def enable_activation_scaling(batch_size):
 
 
 def supports_pre_activation(dtype: DType, channel_scale_mode: int) -> bool:
+    if _PTX_SOURCE is not None:
+        from .ptx.packing import FUSED_ACTIVATIONS
+        return dtype in FUSED_ACTIVATIONS and channel_scale_mode == 4
     if dtype in FP8_INT8_DTYPES:
         return channel_scale_mode in (2, 3, 5)
     if dtype == DType.MXFP8:
@@ -329,23 +332,39 @@ def forward_functional(
                 raise ValueError("Activation output width does not match packed weight width")
             output_width = packed_k
 
-    ptx_plan = None
     if _PTX_SOURCE is not None:
-        if not (scaled_activations and input_dtype == DType.NVFP4.value and
+        source = _PTX_SOURCE.get((input_dtype, W_nbits, meta_args[2]))
+        if not (scaled_activations and source is not None and
                 meta_args[6:8] == [DType.BF16.value, DType.FP32.value] and meta_args[9] == 4 and
                 matmul_type in (-1, GEMLITE_MATMUL_TYPES_MAPPING["GEMM"])):
-            raise ValueError("PTX requires a dense NVFP4 GEMM with BF16 output and FP32 accumulation")
+            raise ValueError("PTX requires a supported dense GEMM with BF16 output and FP32 accumulation")
         from .ptx import _cached_plan
         packed_width = meta_args[14]
-        # set_backend resolved the path and x supplies a concrete CUDA device.
+        # Reject mixed devices before resolving a plan or quantizing the input.
+        if tensor_args[0].device != x.device or tensor_args[1].device != x.device:
+            raise ValueError("PTX activations, weights and scales must be on the same device")
         if not x.is_cuda or not all(0 < dim < 2**31 for dim in (batch_size, out_features, packed_width)):
             raise ValueError("Expected CUDA input and positive int32 PTX dimensions")
-        ptx_plan = _cached_plan(_PTX_SOURCE, batch_size, out_features, packed_width, x.device)
+        if batch_size * max(packed_width, out_features) >= 2**31:
+            # Large vocabulary heads can exceed int32 indexing during vLLM profiling.
+            # Each row quantizes independently. Write slices into one BF16 output.
+            from .ptx import _large_linear
+            from .ptx.packing import BY_ID
+            if not BY_ID[meta_args[12]].rule.independent_rows or pre_activation != "none":
+                raise ValueError("PTX dimensions exceed the supported indexing range")
+            return _large_linear(source, x, tensor_args[:2], bias, out_features, packed_width)
+        ptx_plan = _cached_plan(source, batch_size, out_features, packed_width, x.device)
         if (ptx_plan.weight_metadata != meta_args[1:3] or
                 ptx_plan.weight_elements_per_byte != meta_args[4]):
             raise ValueError("PTX weight format does not match the selected operation")
         if ptx_plan.packer.id != meta_args[12]:
             raise ValueError("PTX kernel and packed layer weight layouts differ. Repack for this manifest")
+
+        a, sa, alpha = ptx_plan.packer.quantize_layer(ptx_plan, x, tensor_args, pre_activation)
+        out = ptx_plan(a, tensor_args[0], sa, tensor_args[1], alpha).view(out_shape)
+        if bias is not None:
+            out += bias
+        return out
 
     #Dynamic activation quantization
     scales_x = None
@@ -362,7 +381,6 @@ def forward_functional(
 
         elif(input_dtype in [DType.MXFP8] and channel_scale_mode == 4): #MXPF8
             x, scales_x = scale_activations_mxfp8(x, w_dtype=torch.float8_e4m3fn, pre_activation=pre_activation)
-
         elif(input_dtype in [DType.MXFP8] and channel_scale_mode == 2): #MXPF8 with post-scale for the activations
             x, scales_x = scale_activations_per_token(
                 x, w_dtype=torch.float8_e4m3fn, pre_activation=pre_activation, output_width=output_width)
@@ -376,16 +394,9 @@ def forward_functional(
                 input_meta_scale, meta_scale = tensor_args[4:]
             else:
                 input_meta_scale = GEMLITE_NVFP4_META_SCALES[x.device.index] if GEMLITE_FAST_NVFP4 else None
-            fuse_alpha = (ptx_plan is not None and not calibrated and input_meta_scale is None
-                          and ptx_plan.can_fuse_alpha)
-            if fuse_alpha:
-                x, scales_x, meta_scale = ptx_plan.quantize_for_gemm(x, tensor_args[3], pre_activation)
-            elif ptx_plan is not None:
-                x, scales_x, meta_scale_a = ptx_plan.quantize(x, input_meta_scale, pre_activation)
-            else:
-                x, scales_x, meta_scale_a = scale_activations_nvfp4(
-                    x, meta_scale=input_meta_scale, pre_activation=pre_activation, output_width=output_width)
-            if not calibrated and not fuse_alpha:
+            x, scales_x, meta_scale_a = scale_activations_nvfp4(
+                x, meta_scale=input_meta_scale, pre_activation=pre_activation, output_width=output_width)
+            if not calibrated:
                 meta_scale = 1.0 / (tensor_args[3] * meta_scale_a)
     # For weight-only NVFP4 (group_size=16): pass stored meta_scale to the kernel
     if not scaled_activations and meta_args[2] == 16:
@@ -396,20 +407,17 @@ def forward_functional(
     group_size          = meta_args[2]
     elements_per_sample = meta_args[4]
 
-    if ptx_plan is not None:
-        out = ptx_plan(x, tensor_args[0], scales_x, tensor_args[1], meta_scale).view(out_shape)
+    if matmul_type >= 0:
+        matmul_type_str = GEMLITE_MATMUL_TYPES[matmul_type]
     else:
-        if matmul_type >= 0:
-            matmul_type_str = GEMLITE_MATMUL_TYPES[matmul_type]
-        else:
-            matmul_type_str = get_matmul_type(
-                x.shape[0], W_nbits, is_mx_dtype(input_dtype), group_size, elements_per_sample
-            )
+        matmul_type_str = get_matmul_type(
+            x.shape[0], W_nbits, is_mx_dtype(input_dtype), group_size, elements_per_sample
+        )
 
-        out = GEMLITE_TRITON_MAPPING[matmul_type_str].forward(
-            x, *tensor_args[:3], scales_x, *meta_args[1:-1], data_contiguous, type_id,
-            meta_scale=meta_scale,
-        ).view(out_shape)
+    out = GEMLITE_TRITON_MAPPING[matmul_type_str].forward(
+        x, *tensor_args[:3], scales_x, *meta_args[1:-1], data_contiguous, type_id,
+        meta_scale=meta_scale,
+    ).view(out_shape)
 
     if bias is not None:
         out += bias
@@ -473,7 +481,8 @@ class GemLiteLinearTriton(torch.nn.Module):
                 + " W_nbits are supported."
             )
 
-        if in_features is not None and out_features is not None:
+        # PTX packing checks the logical shape against the selected layout.
+        if get_backend() != "ptx" and in_features is not None and out_features is not None:
             if (in_features % GemLiteLinearTriton.MIN_SIZE != 0) or (
                 (in_features % group_size != 0) if (group_size is not None and W_nbits < 16) else False
             ):
@@ -580,7 +589,9 @@ class GemLiteLinearTriton(torch.nn.Module):
         self.input_meta_scale = input_meta_scale.detach().to(
             device=self.W_q.device, dtype=torch.float32
         ).reshape(1)
-        self.alpha = 1.0 / (self.meta_scale * self.input_meta_scale)
+        # Match vLLM's calibrated NVFP4 epilogue. Combining the multipliers
+        # before taking the reciprocal changes FP32 rounding and BF16 outputs.
+        self.alpha = (1.0 / self.meta_scale) * (1.0 / self.input_meta_scale)
 
     def _save_to_state_dict(self, destination, prefix, keep_vars):
         # Rebuild metadata from live attributes to ensure consistency
@@ -757,7 +768,8 @@ class GemLiteLinearTriton(torch.nn.Module):
         from .ptx.packing import pack_layer
         if _PTX_SOURCE is None:
             raise ValueError("Select the PTX backend before packing PTX weights")
-        return pack_layer(self, _PTX_SOURCE, W_q, scales, zeros, bias, packed=packed)
+        source = _PTX_SOURCE.get((self.input_dtype.value, self.W_nbits, self.group_size))
+        return pack_layer(self, source, W_q, scales, zeros, bias, packed=packed)
 
     def pack_triton(
         self,

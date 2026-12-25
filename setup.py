@@ -47,8 +47,8 @@ setup(
     package_data={
         "gemlite": ["configs/*.json"],
         "gemlite.ptx": [
-            "Makefile", "exports.map", "*.cpp", "*.h", "README.md",
-            "kernels/*/README.md", "kernels/*/*/README.md",
+            "Makefile", "exports.map", "*.cpp", "*.h", "formats/*.h", "README.md",
+            "kernels/*/manifest.json", "kernels/*/README.md", "kernels/*/*/README.md",
             "kernels/*/*/manifest.json", "kernels/*/*/*.ptx",
         ],
         "gemlite.ptx.helper": ["*.cpp", "shapes.json"],

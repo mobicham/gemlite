@@ -18,7 +18,7 @@ SO_FLAGS += $(shell $(CXX) -Werror -fno-semantic-interposition -x c++ -fsyntax-o
 LIB ?= libgemlite_ptx.so
 all: $(LIB)
 
-$(LIB): gemlite_ptx.cpp gemlite_ptx.h autotune.h exports.map
+$(LIB): gemlite_ptx.cpp $(wildcard *.h formats/*.h) exports.map
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -Wall -Wextra $(SO_FLAGS) $(ARCH_FLAGS) -Wl,--version-script=exports.map -fPIC -shared $< $(LDFLAGS) $(LDLIBS) -o $@
 
 benchmarks: helper/bench_nvfp4 helper/bench_lookup

@@ -5,7 +5,7 @@ import torch
 import gc
 import time
 from tqdm import tqdm
-from gemlite.core import GemLiteLinearTriton, DType, TORCH_TO_DTYPE
+from gemlite.core import GemLiteLinearTriton, DType, TORCH_TO_DTYPE, get_backend
 from gemlite.triton_kernels.utils import M_MAPPING
 from gemlite.triton_kernels.config import BLOCK_QUANT_SIZE
 from gemlite.quant_utils import WeightQuantizerMXFP
@@ -957,6 +957,15 @@ class A8W8_MXFP_dynamic:
         torch.cuda.empty_cache()
         return out_layer
 
+def _mx_device(weight, device):
+    """Respect an explicit packing destination. PTX follows CUDA weights by default."""
+    if device is not None:
+        return device
+    if get_backend() != "ptx":
+        return "cuda:0"
+    return weight.device if weight.is_cuda else torch.device("cuda")
+
+
 def _mx_padded_weight(weight):
     # Grouping a flattened, unaligned weight would mix adjacent output rows.
     pad = -weight.shape[-1] % GemLiteLinearTriton.MIN_SIZE
@@ -968,11 +977,15 @@ def _restore_mx_width(layer, width):
     if layer.in_features != width:
         layer.in_features = width
         layer.orig_shape[1] = width
+        if layer._ptx_meta:
+            # The initial quantization width can itself require a partial W64 panel.
+            # Save the logical width in both checkpoint tensors.
+            layer._promote_to_parameter("metadata", layer.metadata.new_tensor(layer.get_meta_args()))
     return layer
 
 
 class A8Wn_MXFP_dynamic:
-    def __init__(self, device='cuda:0', dtype=None, post_scale=True, fp8=default_fp8, W_nbits=None):
+    def __init__(self, device=None, dtype=None, post_scale=True, fp8=default_fp8, W_nbits=None):
         assert W_nbits is not None, "W_nbits argument should be eitehr 8 or 4, not None)."
         self.device = device
         self.dtype = dtype
@@ -1009,9 +1022,10 @@ class A8Wn_MXFP_dynamic:
         gemlite_dtype = TORCH_TO_DTYPE[dtype]
         group_size = 32
 
-        W_q = weight.to(device=self.device)
-        scales = scales.to(device=self.device) 
-        bias = bias.to(device=self.device, dtype=dtype) if (bias is not None) else None
+        device = _mx_device(weight, self.device)
+        W_q = weight.to(device=device)
+        scales = scales.to(device=device)
+        bias = bias.to(device=device, dtype=dtype) if (bias is not None) else None
 
         gemlite_linear = GemLiteLinearTriton(self.W_nbits, 
                         group_size=group_size, 
@@ -1056,15 +1070,19 @@ class A8Wn_MXFP_dynamic:
         return _restore_mx_width(out_layer, width)
 
 class A8W8_MXFP_dynamic(A8Wn_MXFP_dynamic):
-    def __init__(self, device='cuda:0', dtype=None, post_scale=True, fp8=default_fp8):
+    def __init__(self, device=None, dtype=None, post_scale=None, fp8=default_fp8):
+        if post_scale is None:
+            post_scale = get_backend() != "ptx"
+        if post_scale and get_backend() == "ptx":
+            raise ValueError("PTX MXFP8 uses E8M0 block scales. Set post_scale=False")
         super().__init__(device=device, dtype=dtype, post_scale=post_scale, fp8=fp8, W_nbits=8)
 
 class A8W4_MXFP_dynamic(A8Wn_MXFP_dynamic):
-    def __init__(self, device='cuda:0', dtype=None, post_scale=True, fp8=default_fp8):
+    def __init__(self, device=None, dtype=None, post_scale=True, fp8=default_fp8):
         super().__init__(device=device, dtype=dtype, post_scale=post_scale, fp8=fp8, W_nbits=4)
 
 class A4W4_MXFP_dynamic:
-    def __init__(self, device='cuda:0', dtype=None):
+    def __init__(self, device=None, dtype=None):
         self.device = device
         self.dtype = dtype
         self.quantizer_mx = None
@@ -1089,7 +1107,7 @@ class A4W4_MXFP_dynamic:
         assert scales is not None, "Scales parameter cannot be None. Use from_linear() call to pre-quantize the weights."
 
         #Pre-Quantized
-        assert weight.dtype in [torch.uint8], f"Invalid weight.dtype, should be an MXPF8 valid dtype, got {weight.dtype}."
+        assert weight.dtype in [torch.uint8], f"Invalid weight.dtype, should be uint8 for MXFP4, got {weight.dtype}."
         assert scales.dtype in [torch.float8_e8m0fnu, torch.uint8], f"Invalid scales.dtype, should be e8m0 / view(uint8), got {scales.dtype}."
         assert self.dtype is not None, f"Input dtype should be either torch.float16 or torch.bfloat16, not None."
         assert self.group_size == 32, f"Only group_size=32 is supported for MXFP4, got {self.group_size}"
@@ -1097,9 +1115,10 @@ class A4W4_MXFP_dynamic:
         dtype = self.dtype 
         gemlite_dtype = TORCH_TO_DTYPE[dtype]
 
-        W_q = weight.to(device=self.device)
-        scales = scales.to(device=self.device) 
-        bias = bias.to(device=self.device, dtype=dtype) if (bias is not None) else None
+        device = _mx_device(weight, self.device)
+        W_q = weight.to(device=device)
+        scales = scales.to(device=device)
+        bias = bias.to(device=device, dtype=dtype) if (bias is not None) else None
 
         gemlite_linear = GemLiteLinearTriton(self.W_nbits, 
                         group_size=self.group_size, 
@@ -1138,7 +1157,7 @@ class A4W4_MXFP_dynamic:
         return _restore_mx_width(out_layer, width)
 
 class A4W4_NVFP_dynamic:
-    def __init__(self, device='cuda:0', dtype=None):
+    def __init__(self, device=None, dtype=None):
         self.device = device
         self.dtype = dtype
         self.quantizer_mx = None
@@ -1175,11 +1194,12 @@ class A4W4_NVFP_dynamic:
         dtype = self.dtype
         gemlite_dtype = TORCH_TO_DTYPE[dtype]
 
-        W_q = weight.to(device=self.device)
-        scales = scales.to(device=self.device)
+        device = _mx_device(weight, self.device)
+        W_q = weight.to(device=device)
+        scales = scales.to(device=device)
         if scales.dtype == torch.uint8:
             scales = scales.view(torch.float8_e4m3fn)
-        bias = bias.to(device=self.device, dtype=dtype) if (bias is not None) else None
+        bias = bias.to(device=device, dtype=dtype) if (bias is not None) else None
 
         gemlite_linear = GemLiteLinearTriton(self.W_nbits,
                         group_size=self.group_size,

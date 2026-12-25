@@ -1,9 +1,15 @@
-# SM120 kernel guide
+# SM120a kernel guide
+
+The [architecture manifest](manifest.json) lists exact CUDA device names. It applies to every bundle in this directory. The list follows the [NVIDIA CUDA compute capability table](https://developer.nvidia.com/cuda/gpus) and [Linux driver product names](https://download.nvidia.com/XFree86/Linux-x86_64/615.78.08/README/supportedchips.html). The hardware used for measurements was the RTX PRO 6000 Blackwell Server Edition. Other RTX PRO 6000 Blackwell editions share that calibration. Other listed devices start without saved measurements.
 
 | Bundle | Contents |
 |---|---|
 | [a4w4_dense_nvfp4](a4w4_dense_nvfp4/README.md) | Dense GEMV, GEMM and intra-block split-K with packed NVFP4 weights. |
 | [act_quant_nvfp4](act_quant_nvfp4/README.md) | Activation quantization from BF16 or FP16 to NVFP4. |
+| [a8w8_dense_mxfp8](a8w8_dense_mxfp8/README.md) | E4M3 GEMV, GEMM, split-K and Stream-K with compact W64 weights. |
+| [a4w4_dense_mxfp4](a4w4_dense_mxfp4/README.md) | E2M1 GEMV, GEMM, split-K and Stream-K with compact K64 tails. |
+| [act_quant_mxfp4](act_quant_mxfp4/README.md) | Three BF16 and FP16 quantizers with optional fused activations and paired E8M0 scales. |
+| [act_quant_mxfp8](act_quant_mxfp8/README.md) | Three BF16 and FP16 quantizers with optional fused activations and E8M0 scales. |
 
 ## NVFP4 dense kernel algorithms
 
@@ -31,7 +37,7 @@ The first line of each dense PTX file records metadata. Use `constexpr`, `launch
 
 ## M=1 and M=2
 
-The six fixed-M kernels reuse the same W64 storage and the same bound-call ABI as the other files. Their scalar launch packet has no tensor map parameters. The loader selects a `dispatch_profiles` entry by kernel type (`dense`), GPU, SM count, target, operation and layout. Driver versions record the tuning environment. Exact `autotuned_shapes` entries take priority. With autotuning off, all ranges in a rule must match. Otherwise the loader measures uncached shapes. See [manifest.json](a4w4_dense_nvfp4/manifest.json) for the inclusive M, K and N limits. The regular rankings still handle uncovered sizes.
+The six fixed-M kernels share W64 storage and use scalar launch packets. Their constraints apply to the actual M, including when the loader reuses a bucket winner.
 
 ### Cooperative GEMV on CUDA cores
 
@@ -56,14 +62,6 @@ Four lanes cooperate on 128 consecutive K elements per channel. The `$gv` loop i
 The two split-K kernels use CTA barrier 0 and a warp barrier for the final reduction. The CUDA occupancy query reports two resident blocks per SM. One CTA owns each output tile. Four warps partition the reduction into contiguous ranges of K128 stages. For `L = K / 128`, warp `w` starts at `floor(w * L / 4)` and ends before `floor((w + 1) * L / 4)`. This also handles K values with uneven partition lengths. A direct launch needs at least four stages in total, so K must be at least 512 and divisible by 256.
 
 Each warp pipelines four stages of W64 weights and activations and accumulates native NVFP4 MMA results in FP32. After a block barrier, the last three warps write their partials into the shared memory previously used for staging. Warp 0 adds those partials in order, applies alpha once and writes BF16. Changing the order of the sums can affect the last bits. There is one kernel launch per projection, with no atomics or global workspace.
-
-| Kernel | M | N limit | K range |
-|---|---|---:|---|
-| [gemm_splitk_8x32x128.ptx](a4w4_dense_nvfp4/gemm_splitk_8x32x128.ptx) | 4 or 8 | 4608 | 768–33280 |
-| [gemm_splitk_16x32x128.ptx](a4w4_dense_nvfp4/gemm_splitk_16x32x128.ptx) | 16 | 3072 | 768–33280 |
-| [gemm_splitk_16x32x128.ptx](a4w4_dense_nvfp4/gemm_splitk_16x32x128.ptx) | 24 or 32 | 2048 | 768–33280 |
-
-These limits apply with autotuning off. They are inclusive and specific to the bundled RTX PRO 6000 NVFP4 profile. Other shapes continue through the offline rankings or calibrated estimates. For example, the Glimmer QKV projection at K=6656 and N=4608 uses split-K for M=4 and 8. The wider Glimmer gate/up and down projections stay on their previous routes.
 
 ## Small tiles with ordinary asynchronous copies
 
@@ -107,16 +105,7 @@ The producer waits for the free-stage barrier and executes the async proxy fence
 
 ## How a Glimmer layer gets a kernel
 
-[manifest.json](a4w4_dense_nvfp4/manifest.json) ranks compatible files offline by GPU, M interval and power-of-two buckets for N and K. Exact `MxKxN` winners in `autotuned_shapes` take precedence in all modes. The default measures compatible PTX files on a miss. The `validated_shapes` audit lists do not select winners. See [autotuning](../../README.md#autotuning) for the shared timing policy.
-
-With `set_autotune(None)`, the loader uses exact winners first. On a miss it checks range rules, nearby rankings through M=128, then the calibrated estimate. The SM120 profile allows persistent kernels on small grids. Examples from the Glimmer TP1 MLP follow. All of these are exact manifest entries.
-
-| M | Gate/up, K=6656 and N=39936 |
-|---:|---|
-| 128 | `gemm_128x128x128_v1` |
-| 160, 192, 256, 384 | `gemm_128x256x128_v2` |
-
-A common grid size does not guarantee the same timing for partial M tiles. See the [loader guide](../../README.md) for measurement, packing and binding details.
+The [manifest](a4w4_dense_nvfp4/manifest.json) supplies device-specific exact choices. The loader checks the actual shape, then a compatible M bucket. On a miss, `None` uses the first compatible `default_files` entry and the other modes measure candidates. Only `fast` uses `fast_m_ranges` for pruning. See [autotuning](../../README.md#autotuning).
 
 ## Where another algorithm could help
 

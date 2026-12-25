@@ -8,6 +8,12 @@
 extern "C" {
 #endif
 
+// All dense formats use BF16 output. For MXFP4, K is a multiple of 64,
+// A is [M,K/2] E2M1, low nibble first. A scales are [K/64,round_up(M,128),2]
+// in lane order with consecutive E8M0 pairs. Pass null alpha.
+// For MXFP8, A is [M,K] E4M3, a_scales
+// is [K/32, round_up(M,128)] in lane order and alpha must be null.
+// W64 inputs use the layout returned by glptx_pack_weights.
 // Dense NVFP4 -> BF16. All addresses are 16-byte aligned device pointers.
 // A [M,K/2] and B [N,K/2] store consecutive E2M1 pairs, low nibble first.
 // A scales [M,K/16] and B scales [K/16,N] store E4M3. All four are row-major.
@@ -28,6 +34,11 @@ typedef struct {
 GLPTX_API const glptx_format* glptx_plan_format(const glptx_plan* plan);
 GLPTX_API const char* glptx_plan_operation(const glptx_plan* plan);
 
+// Resolve and validate the architecture under the supplied kernels directory.
+// The driver must be initialized. Returns a borrowed process-lifetime string,
+// or NULL on failure. Use the returned directory name to locate the bundle.
+GLPTX_API const char* glptx_architecture(const char* kernels, int ordinal);
+
 // Open a dense or activation manifest once per CUDA context and file.
 // Standalone activation dispatches only support the quantizer API.
 // Resolve dense plans on that context before graph capture. Concurrent
@@ -36,25 +47,42 @@ GLPTX_API const char* glptx_plan_operation(const glptx_plan* plan);
 // Never glptx_release a borrowed plan. Finish all users before calling close.
 typedef struct glptx_dispatch glptx_dispatch;
 GLPTX_API int glptx_open(const char* path, glptx_dispatch** dispatch);
-// Scope the profile, rankings, and plan cache to one declared operation.
+// Scope the profile and kernel choices to one declared operation.
 GLPTX_API int glptx_open_operation(const char* path, const char* operation, glptx_dispatch** dispatch);
 // Null mode reads GEMLITE_PTX_AUTOTUNE once at open (fast by default).
 // Run uncached GEMMs before graph capture. Pass "none" for manifest routing.
 GLPTX_API int glptx_open_tuned(const char* path, const char* operation, const char* mode, glptx_dispatch** out);
+// Offline dispatch. Ignore saved choices and M buckets for dense and activation
+// measurements, without changing inference handles or writing any files.
+GLPTX_API int glptx_open_for_tuning(const char* path, const char* operation, const char* mode, glptx_dispatch** out);
 // Set the mode before resolving a plan. Changing it affects subsequent
 // resolutions and quantizer calls. Existing GEMM plans and bindings stay
 // fixed. Resolve again and warm up before capturing a different winner.
 GLPTX_API int glptx_set_autotune(glptx_dispatch* dispatch, const char* mode);
-// Optional stream-aware allocator for the temporary L2 eviction buffer.
+// Optional stream-aware allocator for temporary tuning buffers.
 // Install before resolving plans or loading a quantizer. Keep callbacks live
 // until all handles are released. Return zero on allocation failure.
 typedef CUdeviceptr (*glptx_alloc_fn)(size_t bytes, CUstream stream, int device);
 typedef void (*glptx_free_fn)(CUdeviceptr ptr);
 GLPTX_API int glptx_set_allocator(glptx_dispatch*, glptx_alloc_fn, glptx_free_fn);
 GLPTX_API const glptx_plan* glptx_resolve(glptx_dispatch* dispatch, int m, int n, int k);
+// Variable shapes: acquire an owned plan without pinning it in the dispatch.
+// The dispatch still shares bucket decisions and modules. Use glptx_release
+// when done. As with glptx_load, retain modules for outstanding graph uses.
+GLPTX_API glptx_plan* glptx_acquire(glptx_dispatch* dispatch, int m, int n, int k);
+// Rebuild a launch plan during capture from a resident module and a known
+// choice. Returns NULL on a miss. Same ownership as glptx_acquire.
+GLPTX_API glptx_plan* glptx_acquire_cached(glptx_dispatch* dispatch, int m, int n, int k);
+// Lookup before packing. The returned string belongs to the dispatch.
+GLPTX_API const char* glptx_dispatch_layout(const glptx_dispatch* dispatch);
 GLPTX_API void glptx_close(glptx_dispatch* dispatch);
 
-// Optional activation_quant profile. A nonzero scratch address points to
+// MXFP4 uses the same BF16 and FP16 activation modes as NVFP4 below.
+// Logical width (stride/2 for gated modes) <= K. M*K/2 output bytes and
+// round_up(M,128)*K/32 scale bytes. No meta or scratch is needed.
+// MXFP8 uses the same modes and logical width rule, M*K E4M3 bytes,
+// round_up(M,128)*K/32 scale bytes, and null meta, scratch and weight.
+// NVFP4 activation_quant profile. A nonzero scratch address points to
 // four private bytes and requests dynamic scaling (meta is written). With
 // scratch=0, meta is the supplied FP32 multiplier unless the caller sets
 // GLPTX_DYNAMIC_SCALE for fused decode. Inputs are contiguous.
@@ -112,7 +140,10 @@ GLPTX_API int glptx_bucket_m(const glptx_plan* plan);
 GLPTX_API void glptx_release(glptx_plan* plan);
 
 // Query once when loading a plan. W64 kernels require a one-time rearrangement
-// of B and B scales before binding. Supply two disjoint output buffers of
+// of B and B scales before binding. For MXFP4 pass row-major packed E2M1
+// [N,K/2] with E8M0 [N,K/32]. For MXFP8 pass row-major E4M3
+// [N,K] and E8M0 [N,K/32]. Outputs have the same byte counts.
+// For NVFP4, Supply two disjoint output buffers of
 // N*K/2 and N*K/16 bytes, separate from the two GemLite source buffers.
 // Use the packed addresses in glptx_buffers.b and .b_scales thereafter.
 // W64 weights are reusable for all W64 plans with the same N and K.
@@ -132,6 +163,18 @@ GLPTX_API int glptx_bind_weights(const glptx_plan* plan, CUdeviceptr b, CUdevice
 GLPTX_API CUresult glptx_launch_weights(const glptx_weights* weights, CUdeviceptr a, CUdeviceptr sa,
                                CUdeviceptr alpha, CUdeviceptr c, CUstream stream);
 GLPTX_API void glptx_unbind_weights(glptx_weights* weights);
+
+// Stream-K and cross-CTA split-K use a caller-owned, 16-byte aligned,
+// nonaliasing workspace. Query before the first call (maximum for tuning)
+// and again after selection (winner only). Pass zero for both when unused.
+// Bindings retain addresses, so keep workspace live for all graph replays.
+GLPTX_API size_t glptx_workspace_bytes(const glptx_plan*);
+GLPTX_API int glptx_bind_workspace(const glptx_plan*, const glptx_buffers*, CUdeviceptr scratch,
+                                  size_t bytes, glptx_call**);
+GLPTX_API CUresult glptx_gemm_workspace(const glptx_plan*, const glptx_buffers*, CUdeviceptr scratch,
+                                       size_t bytes, CUstream);
+GLPTX_API CUresult glptx_launch_weights_workspace(const glptx_weights*, CUdeviceptr a, CUdeviceptr sa,
+        CUdeviceptr alpha, CUdeviceptr c, CUdeviceptr scratch, size_t bytes, CUstream);
 
 // Original two-dimensional layout only. These reject W64 plans.
 GLPTX_API CUresult glptx_gemm(const glptx_plan* plan, const glptx_buffers* buffers, CUstream stream);

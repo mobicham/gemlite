@@ -10,6 +10,7 @@
 #include <nlohmann/json.hpp>
 #include <random>
 #include <stdexcept>
+#include <unordered_set>
 #include <string>
 #include <vector>
 
@@ -65,7 +66,7 @@ int main(int argc, char** argv) try {
     auto add = [&](auto& shapes, ShapeDense s, const std::string& file) {
         const auto* p = glptx_resolve(dispatch, s.m, s.n, s.k);
         if (!p) throw std::runtime_error(glptx_error());
-        if (file != std::string(glptx_id(p)) + ".ptx" ||
+        if (!*glptx_id(p) || (!file.empty() && file != std::string(glptx_id(p)) + ".ptx") ||
             p != glptx_resolve(dispatch, s.m, s.n, s.k))
             throw std::runtime_error("Wrong or unstable plan for " + file);
         shapes.push_back(s);
@@ -73,20 +74,32 @@ int main(int argc, char** argv) try {
     if (argc == 3) {
         nlohmann::json doc;
         std::ifstream(argv[1]) >> doc;
-        const auto& winners = doc.at("dispatch_profiles").at(0).at("autotuned_shapes");
+        char name[256]{};
+        check(cuDeviceGetName(name, sizeof(name), device));
+        const auto& groups = doc.at("dispatch_profiles").at(0).at("autotuned_shapes");
+        auto winners = groups.is_object() ? groups : nlohmann::json::object();
+        if (groups.is_array()) {
+            for (const auto& group : groups) {
+                const auto& devices = group.at("device");
+                if (std::find(devices.begin(), devices.end(), name) != devices.end())
+                    winners.update(group.at("shapes"));
+            }
+        }
         for (auto it = winners.begin(); it != winners.end(); ++it) {
             ShapeDense s{};
             if (std::sscanf(it.key().c_str(), "%dx%dx%d", &s.m, &s.k, &s.n) != 3)
                 throw std::runtime_error("Invalid bundled shape key");
             add(exact, s, it.value());
         }
+        // Audit entries say which shapes ran correctly, not which kernel won.
+        std::unordered_set<std::string> seen;
         for (const auto& v : doc.at("variants")) {
             for (const auto& r : v.at("validated_shapes")) {
                 auto key = r[0].dump() + "x" + r[1].dump() + "x" + r[2].dump();
-                if (!winners.contains(key)) add(other, {r[0],r[2],r[1]}, v.at("file"));
+                if (!winners.contains(key) && seen.insert(key).second)
+                    add(other, {r[0],r[2],r[1]}, "");
             }
         }
-        if (other.empty()) throw std::runtime_error("No non-exact shapes in bundle");
     } else {
         ShapeDense s;
         std::string file;
@@ -97,7 +110,7 @@ int main(int argc, char** argv) try {
         }
         if (!std::cin.eof()) throw std::runtime_error("Invalid query");
     }
-    if (exact.empty()) throw std::runtime_error("Empty query set");
+    if (exact.empty() && other.empty()) throw std::runtime_error("Empty query set");
     auto measure = [&](const auto& shapes) {
         std::vector<ShapeDense> queries;
         while (queries.size() < 8192)
@@ -110,8 +123,10 @@ int main(int argc, char** argv) try {
         std::cout << "repeat ";
         time_lookups(dispatch, queries);
     };
-    std::cout << (argc == 3 ? "exact " : "input ");
-    measure(exact);
+    if (!exact.empty()) {
+        std::cout << (argc == 3 ? "exact " : "input ");
+        measure(exact);
+    }
     if (!other.empty()) {
         std::cout << "non-exact ";
         measure(other);

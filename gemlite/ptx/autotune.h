@@ -96,40 +96,54 @@ struct Options {
     CUdevice device{};
     int l2_bytes = 0;
 
-    void set_device(CUdevice active) {
-        device = active;
-        if (cuDeviceGetAttribute(&l2_bytes, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, device) != CUDA_SUCCESS ||
-                l2_bytes <= 0)
-            l2_bytes = 256 * 1024 * 1024;
-    }
-
     explicit Options(Mode mode) : policy(mode) {}
 };
 
-// One temporary L2-sized allocation holds both rotated inputs and eviction
-// storage. Large streaming operations do not need either.
-struct Eviction {
+// All candidate graphs share the same temporary storage. Only allocation
+// failure can shrink a max batch. Propagate other driver errors.
+struct Temporary {
     CUdeviceptr ptr = 0;
-    CUstream stream;
-    int bytes = 0;
-    glptx_free_fn release;
-    Eviction(CUstream stream, const Options& opts, bool streaming) : stream(stream), release(opts.release) {
-        if (streaming) return;
-        bytes = opts.l2_bytes;
+    CUstream stream = nullptr;
+    glptx_free_fn release = nullptr;
+    Temporary() = default;
+    Temporary(const Temporary&) = delete;
+
+    bool allocate(size_t bytes, CUstream st, const Options& opts) {
+        stream = st;
+        release = opts.release;
         if (opts.alloc) {
-            ptr = opts.alloc(bytes, stream, opts.device);
+            ptr = opts.alloc(bytes, st, opts.device);
         } else {
-            const auto rc = cuMemAllocAsync(&ptr, bytes, stream);
-            if (rc != CUDA_ERROR_OUT_OF_MEMORY) check(rc);
+            const auto rc = cuMemAllocAsync(&ptr, bytes, st);
+            if (rc == CUDA_ERROR_OUT_OF_MEMORY) return false;
+            check(rc);
         }
-        if (!ptr) throw std::runtime_error("Insufficient memory for PTX L2 eviction. "
-                                           "Use set_autotune(None) or precompute the shape.");
+        if (ptr & 15) throw std::runtime_error("Unaligned PTX tuning allocation");
+        return ptr != 0;
     }
-    Eviction(const Eviction&) = delete;
-    ~Eviction() {
+    ~Temporary() {
         if (!ptr) return;
         if (release) release(ptr);
         else cuMemFreeAsync(ptr, stream);
+    }
+};
+
+// The operation declares its buffers once. Without a base address this
+// computes the allocation size and returns the original layer. Subsequent
+// layers preserve alignment, including views into unaligned inputs.
+struct Layer {
+    bool full;
+    CUstream stream;
+    CUdeviceptr base = 0;
+    size_t bytes = 0;
+
+    CUdeviceptr buffer(CUdeviceptr src, size_t length, bool read = true) {
+        if (!src) return 0;
+        const size_t offset = bytes + (src & 15);
+        bytes = (offset + length + 15) & ~size_t(15);
+        if (!base) return src;
+        if (read) check(cuMemcpyDtoDAsync(base + offset, src, length, stream));
+        return base + offset;
     }
 };
 
@@ -224,19 +238,12 @@ struct DeviceTiming {
         return shared;
     }
 };
-// One read-only operand and its optional scale tensor can rotate between
-// launches. Other traffic counts toward cache capacity but needs no copy.
+// Fast mode uses a cache budget for input rotation and read-only eviction.
 struct Inputs {
-    CUdeviceptr data;
-    size_t bytes;
-    CUdeviceptr scales;
-    size_t scale_bytes, other_bytes;
-    size_t max_copy_bytes = SIZE_MAX;  // The remainder is reserved for read-only eviction.
-
+    size_t input_bytes, other_bytes;
+    size_t max_copy_bytes = SIZE_MAX;
     bool measure_reuse = false;
-    size_t scale_offset() const { return ((data & 15) + bytes + 15) & ~size_t(15); }
-    size_t stride() const { return scale_offset() + ((scale_bytes + 15) & ~size_t(15)); }
-    bool streaming(size_t cache) const { return bytes + scale_bytes + other_bytes >= 2*cache; }
+    bool streaming(size_t cache) const { return input_bytes + other_bytes >= 2*cache; }
 };
 
 inline float elapsed(const Event& start, const Event& stop) {
@@ -286,26 +293,43 @@ struct Tuner {
 
     // Dispatch owns the typed lookup cache. JSON is only a measurement report.
     // Each layer captures one complete operation including scratch initialization.
-    template<class Key, class Enqueue, class Prepare = std::nullptr_t>
+    template<class Key, class MakeLayer, class Enqueue, class Prepare = std::nullptr_t>
     size_t measure(const Key& key, int measured_m, const std::vector<std::string>& names,
                    Mode policy, CUstream stream, const Inputs& in, size_t pilot_index,
-                   Enqueue enqueue, Prepare prepare = nullptr) {
+                   MakeLayer make_layer, Enqueue enqueue, Prepare prepare = nullptr) {
         const size_t count = names.size();
         if (pilot_index >= count || policy == Mode::Disabled)
             throw std::logic_error("No compatible candidates for PTX autotuning");
         require_uncaptured(stream);
         auto& device = DeviceTiming::get(options->device);
         std::lock_guard<std::mutex> device_lock(device.mutex);
-        const bool exhaustive = policy == Mode::Max;
-        const bool streaming = in.streaming(options->l2_bytes);
-        if (!streaming && !reader) reader = device.reader();
-        Eviction cache(stream, *options, streaming);
-        if (cache.ptr & 15) throw std::runtime_error("Unaligned PTX cache buffer");
-        if (cache.bytes) check(cuMemsetD8Async(cache.ptr, 0, cache.bytes, stream));
+        const bool max_mode = policy == Mode::Max;
+        Layer layout{max_mode, stream};
+        auto first = make_layer(layout);
+        std::vector<decltype(first)> inputs{first};
+        constexpr size_t max_layers = 16;
+        std::vector<Temporary> storage(max_mode ? max_layers - 1 : 1);
+        const size_t cache_bytes = max_mode || in.streaming(options->l2_bytes) ? 0 : options->l2_bytes;
+        size_t used = 0;
+        if (max_mode) {
+            // The caller owns layer zero. Grow one layer at a time until
+            // the allocator runs out of room, with no L2 allocation or flush.
+            for (auto& block : storage) {
+                if (!block.allocate(layout.bytes, stream, *options)) break;
+                Layer next{true, stream, block.ptr};
+                inputs.push_back(make_layer(next));
+            }
+        } else if (cache_bytes) {
+            if (!reader) reader = device.reader();
+            if (!storage[0].allocate(cache_bytes, stream, *options))
+                throw std::runtime_error("Insufficient memory for PTX L2 eviction. "
+                                         "Use set_autotune(None) or precompute the shape.");
+            check(cuMemsetD8Async(storage[0].ptr, 0, cache_bytes, stream));
+        }
 
         Stream recorder;
         Graph pilot;
-        pilot.record(recorder.value, [&] { check(enqueue(pilot_index, recorder.value, in.data, in.scales)); });
+        pilot.record(recorder.value, [&] { check(enqueue(pilot_index, recorder.value, first)); });
         auto time_once = [&](const Graph& g) {
             Event begin, end;
             check(cuEventRecord(begin.value, stream));
@@ -325,36 +349,26 @@ struct Tuner {
             for (unsigned r = 1; r < warmup; ++r) check(cuGraphLaunch(pilot.exec, stream));
         }
         const float estimate = time_once(pilot);
-        // Each timed graph consumes distinct inputs once. When scratch fills
-        // up, accept a shorter window instead of repeating hot addresses.
-        const size_t capacity = 1 + std::min<size_t>(cache.bytes, in.max_copy_bytes) / in.stride();
-        std::vector<std::pair<CUdeviceptr, CUdeviceptr>> inputs{{in.data, in.scales}};
-        size_t used = 0;
+        const size_t capacity = 1 + std::min(cache_bytes, in.max_copy_bytes) / layout.bytes;
         auto extend = [&](size_t target) {
             while (inputs.size() < std::min(target, capacity)) {
-                const auto base = cache.ptr + used;
-                const auto ptr = base + (in.data & 15);
-                const auto scales = in.scale_bytes ? base + in.scale_offset() : 0;
-                check(cuMemcpyDtoDAsync(ptr, in.data, in.bytes, stream));
-                if (in.scale_bytes)
-                    check(cuMemcpyDtoDAsync(scales, in.scales, in.scale_bytes, stream));
-                inputs.emplace_back(ptr, scales);
-                used += in.stride();
+                Layer next{false, stream, storage[0].ptr + used};
+                inputs.push_back(make_layer(next));
+                used += layout.bytes;
             }
         };
         auto clear = [&] {
-            if (streaming) return;
-            reader->read(cache.ptr + used, cache.bytes - used, stream);
+            if (!cache_bytes) return;
+            reader->read(storage[0].ptr + used, cache_bytes - used, stream);
             if constexpr (!std::is_same_v<Prepare, std::nullptr_t>) prepare(*reader, stream);
         };
         auto capture = [&](Graph& graph, size_t i) {
             graph.record(recorder.value, [&] {
-                for (auto [data, scales] : inputs)
-                    check(enqueue(i, recorder.value, data, scales));
+                for (const auto& layer : inputs) check(enqueue(i, recorder.value, layer));
             });
             check(cuGraphUpload(graph.exec, stream));
         };
-        if (estimate < 50.f) {
+        if (!max_mode && estimate < 50.f) {
             // A short batch amortizes the event/launch floor on tiny kernels.
             constexpr float window_us = 128.f;
             extend(64);
@@ -369,8 +383,8 @@ struct Tuner {
         const size_t layers = inputs.size();
         // Include one warm pass when the operation can consume recently
         // produced data. Both passes share the same buffers and event pair.
-        const size_t footprint = used + in.stride() + in.other_bytes;
-        const unsigned replays = in.measure_reuse && footprint < size_t(cache.bytes) ? 2 : 1;
+        const size_t footprint = used + layout.bytes + in.other_bytes;
+        const unsigned replays = in.measure_reuse && footprint < cache_bytes ? 2 : 1;
         std::vector<Graph> graphs(count);
         for (size_t i = 0; i < count; ++i) capture(graphs[i], i);
         std::vector<size_t> order(count);
@@ -409,33 +423,44 @@ struct Tuner {
             });
         };
 
-        constexpr unsigned screen = 2;
-        run(screen);
-        const float fastest = medians[order.front()];
-        while (order.size() > 1) {
-            // Max screens every compatible kernel. Fast keeps the full
-            // near-tie band and caps only the wider band at four.
-            const float ratio = exhaustive ? 2.f : (order.size() > 4 ? 1.03f : 1.10f);
-            if (medians[order.back()] <= fastest * ratio) break;
-            order.pop_back();
+        run(2);
+        json warmup_us = json::object();
+        if (max_mode) {
+            // Rank the two warmup replays. Only fresh finalist samples
+            // contribute to the selected kernel and its reported median.
+            constexpr size_t max_finalists = 10;
+            for (size_t i = 0; i < count; ++i) warmup_us[names[i]] = medians[i];
+            order.resize(std::min(count, max_finalists));
+            std::fill(counts.begin(), counts.end(), 0);
+            run(16);
+        } else {
+            const float fastest = medians[order.front()];
+            while (order.size() > 1) {
+                const float ratio = order.size() > 4 ? 1.03f : 1.10f;
+                if (medians[order.back()] <= fastest * ratio) break;
+                order.pop_back();
+            }
+            if (order.size() > 1) run(8);
         }
-        if (order.size() > 1 || exhaustive) run(exhaustive ? 16 : 8);
         device.last_measure = Clock::now();
         const size_t best = order.front();
         json times = json::object(), samples_per_file = json::object();
         for (size_t i = 0; i < count; ++i) {
+            if (!counts[i]) continue;
             times[names[i]] = medians[i];
             samples_per_file[names[i]] = counts[i];
         }
         std::lock_guard<std::mutex> lock(mutex);
-        records[key.str()] = {
+        auto& record = records[key.str()];
+        record = {
             {"bucket_m", key.m}, {"measured_m", measured_m},
             {"file", names[best]}, {"median_us", times}, {"trials", counts[best]},
-            {"mode", exhaustive ? "max" : "fast"}, {"samples", samples_per_file},
+            {"mode", max_mode ? "max" : "fast"}, {"samples", samples_per_file},
             {"pilot", names[pilot_index]}, {"warmup", warmup},
             {"layers", layers}, {"replays", replays},
-            {"l2_bytes", options->l2_bytes}, {"eviction_bytes", cache.bytes-used}
+            {"l2_bytes", options->l2_bytes}, {"eviction_bytes", cache_bytes-used}
         };
+        if (max_mode) record["warmup_us"] = std::move(warmup_us);
         return best;
     }
 };

@@ -151,6 +151,28 @@ def test_compressed_tensor_fp8_activation_mode(monkeypatch, routing_layer, toggl
     assert type(scheme).__name__ == expected
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip or torch.cuda.get_device_capability() < (10, 0),
+    reason="Requires NVIDIA Blackwell or newer",
+)
+def test_compressed_tensor_nvfp4_calibration(monkeypatch, tmp_path):
+    from gemlite.vllm import common
+
+    monkeypatch.setattr(common, "CACHE_FILE", str(tmp_path / "cache.json"))
+    layer = torch.nn.Module()
+    layer.params_dtype = torch.bfloat16
+    layer.weight_packed = torch.full((256, 128), 0x22, dtype=torch.uint8, device="cuda")
+    layer.weight_scale = torch.ones(256, 16, device="cuda").to(torch.float8_e4m3fn)
+    # In FP32, the reciprocal of the rounded reciprocal of 7 differs from 7.
+    a = layer.input_global_scale = torch.tensor([7.0], device="cuda")
+    w = layer.weight_global_scale = torch.tensor([11.0], device="cuda")
+    backend.GemliteCTW4A4Fp4().process_weights_after_loading(layer)
+
+    gl = layer.gemlite_linear
+    assert torch.equal(gl.input_meta_scale, a)
+    assert torch.equal(gl.alpha, (1.0 / a) * (1.0 / w))
+
+
 @pytest.mark.skipif(backend.GemliteCTW8A8Mxfp8 is None, reason="vLLM lacks the MXFP8 loader")
 @pytest.mark.parametrize("toggle,dynamic,expected", [
     ("A8W8_MXFP_DYNAMIC", True, "GemliteCTW8A8Mxfp8"),

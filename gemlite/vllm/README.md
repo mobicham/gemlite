@@ -185,9 +185,9 @@ select it via `VLLM_GEMLITE_ONTHEFLY_QUANT`.
 
 | Name                          | Default   | Purpose                                              |
 | ----------------------------- | --------- | ---------------------------------------------------- |
-| `GEMLITE_BACKEND` | `triton` | For [native PTX](../ptx/README.md), set `GEMLITE_BACKEND=ptx` with the Linux package installed. When GemLite is enabled, NVFP4 activation quantization and GEMM both use PTX. Other quantization formats keep their stock vLLM kernels by default. Each layer packs weights once at load time. |
+| `GEMLITE_BACKEND` | `triton` | For [native PTX](../ptx/README.md), set `GEMLITE_BACKEND=ptx` with the Linux package installed. When GemLite is enabled, NVFP4, MXFP4 and MXFP8 activation quantization and GEMM use PTX. MXFP4 and MXFP8 quantize BF16 or FP16 input and require N divisible by 64. GEMM output is BF16. The layer rounds K up to 64 for MXFP4 or 32 for MXFP8. Supply a scale for every partial group. Use `A4W4_MXFP_DYNAMIC` for compressed-tensors MXFP4. W4A8 checkpoints retain the stock vLLM backend. Use `VLLM_GEMLITE_ENABLE_LIST=A4W4_NVFP_DYNAMIC` to select NVFP4 alone. Each layer packs weights once at load time. |
 | `GEMLITE_PTX_AUTOTUNE` | `fast` | Measure compatible candidates on a cache miss. Use `max` for extra samples or `none` for offline selection. Warm up both operations before graph capture. |
-| `GEMLITE_PTX_MANIFEST` | (unset) | Override the bundled SM120 manifest with a trusted absolute path readable by all workers. |
+| `GEMLITE_PTX_MANIFEST` | (unset) | Override a single format with a trusted absolute manifest path readable by all workers. Each worker selects its architecture and device group independently. |
 | `VLLM_GEMLITE_ENABLE`         | `0`       | Set to `"1"` to route pre-quantized checkpoints through gemlite. Required for `vllm serve` (both plugin and bootstrap paths). |
 | `VLLM_GEMLITE_FUSE_ACT_QUANT` | `1` | Fuse eligible MLP activations with input quantization. This controls fusion only. The selected backend still quantizes the input. |
 | `VLLM_GEMLITE_ENABLE_LIST`    | (unset)   | Comma-separated subset of `SUPPORTED` scheme names.  |
@@ -196,6 +196,7 @@ select it via `VLLM_GEMLITE_ONTHEFLY_QUANT`.
 
 ## Notes
 
+- **PTX devices** — Each worker checks its exact CUDA device name against the [architecture manifest](../ptx/kernels/sm_120a/manifest.json). Supported devices without precomputed entries measure their own choices during warmup. The recorded SM count and driver version do not gate device support.
 - **PTX warmup** — warm up GEMM and activation quantization for each graph size before capture. A first measurement during capture raises a warmup error. On vLLM versions with `VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME`, leave it at `0` so each size gets an eager pass. Each tuning pass uses one temporary PyTorch allocation sized to the device's L2 cache. An exact manifest winner skips timing.
 - **Batch sizes** — replay uses the captured size. For example, three decode tokens can run in a compatible four-token graph without tuning M=3. An eager batch uses its actual scheduled token count. With a budget of 16,384 tokens a single 17,413-token prompt can run as 16,384 and 1,029 tokens. With PTX autotuning, the 1,029-token remainder shares a dense kernel choice with 1,103 tokens via bucket 1,536. The bundled NVFP4 quantizer also uses bucket 1,536 for these Glimmer sizes. Both forward passes still launch at the actual row count. Verified exact entries take priority.
 - **Triton backend autotune cache** — first call on a new shape runs Triton autotune (can

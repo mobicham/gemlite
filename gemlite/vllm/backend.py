@@ -68,6 +68,13 @@ except ImportError:
         ModelOptLinearMethod as ModelOptNvFp4LinearMethod,
     )
 
+try:
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptMxFp8Config, ModelOptLinearMethod,
+    )
+except ImportError:
+    ModelOptMxFp8Config = None
+
 from gemlite.triton_kernels.config import BLOCK_QUANT_SIZE
 
 from .common import load_cache
@@ -78,7 +85,7 @@ from .schemes import (
     GemliteCTW8A8Int8, GemliteCTWNA16Int,
     GemliteFp8BlockLinearMethod, GemliteFp8PerTensorLinearMethod,
     GemliteA16W4GroupLinearMethod, GemliteGGUFLinearMethod,
-    GemliteNvFp4LinearMethod,
+    GemliteNvFp4LinearMethod, GemliteMxFp8LinearMethod,
 )
 
 
@@ -131,7 +138,7 @@ SUPPORTED = {
     "A16W8_FP8",            # FP8 weight-only per-channel
     "A16W8_INT8",           # INT8 weight-only
     "A8W8_INT8_DYNAMIC",    # INT8 dynamic
-    "A8W8_MXFP_DYNAMIC",    # MXFP8 dynamic (compressed-tensors)
+    "A8W8_MXFP_DYNAMIC",    # MXFP8 dynamic (compressed-tensors and PTX ModelOpt)
     "A4W4_NVFP_DYNAMIC",    # NVFP4 (ModelOpt + compressed-tensors)
     "A8W4_MXFP_DYNAMIC",    # MXFP4 weights + dynamic MXFP8 activations
     "A4W4_MXFP_DYNAMIC",    # MXFP4 dynamic
@@ -200,6 +207,15 @@ class GemliteModelOptNvFp4Config(ModelOptNvFp4Config):
         return method
 
 
+if ModelOptMxFp8Config is not None:
+    class GemliteModelOptMxFp8Config(ModelOptMxFp8Config):
+        def get_quant_method(self, layer, prefix):
+            method = super().get_quant_method(layer, prefix)
+            if isinstance(method, ModelOptLinearMethod) and self.quant_method == "MXFP8":
+                return GemliteMxFp8LinearMethod(self, method)
+            return method
+
+
 class GemliteCompressedTensorsConfig(CompressedTensorsConfig):
     @classmethod
     def get_name(cls):
@@ -227,6 +243,13 @@ class GemliteCompressedTensorsConfig(CompressedTensorsConfig):
             and str(getattr(input_quant, "type", "")).lower().endswith("float")
         )
         if is_mxfp4_w4a8:
+            # Enabling PTX A4W4 must preserve the activation precision of W4A8 checkpoints.
+            from gemlite import get_backend
+            if get_backend() == "ptx":
+                return super()._get_scheme_from_parts(
+                    weight_quant, input_quant, output_quant=output_quant,
+                    format=format, layer_name=layer_name,
+                )
             if "A8W4_MXFP_DYNAMIC" in _ENABLED:
                 return GemliteCTW4A8Mxfp4()
             if "A4W4_MXFP_DYNAMIC" in _ENABLED:
@@ -445,7 +468,7 @@ class GemliteGGUFConfig(GGUFConfig):
 # ---------------------------------------------------------------------------
 
 _V2_SUPPORTED_METHODS = (
-    "GemliteNvFp4LinearMethod",
+    "GemliteNvFp4LinearMethod", "GemliteMxFp8LinearMethod",
     "GemliteFp8BlockLinearMethod",
     "GemliteFp8PerTensorLinearMethod",
     "GemliteA16W4GroupLinearMethod",
@@ -469,7 +492,11 @@ def _register_v2_methods() -> None:
 
 
 def _build_overrides() -> dict[str, type]:
+    from gemlite import get_backend
     o: dict[str, type] = {}
+    if (get_backend() == "ptx" and ModelOptMxFp8Config is not None
+            and "A8W8_MXFP_DYNAMIC" in _ENABLED):
+        o["modelopt_mxfp8"] = GemliteModelOptMxFp8Config
     if _ENABLED & {"A8W8_FP8_DYNAMIC", "A16W8_FP8"}:
         o["fp8"] = GemliteFp8Config
     if "A4W4_NVFP_DYNAMIC" in _ENABLED:
@@ -512,7 +539,10 @@ def enable_gemlite(names: Optional[Iterable[str]] = None) -> None:
     from gemlite import get_backend
     # A mixed checkpoint can also contain MXFP8 or other vLLM-native layers.
     # Only claim schemes for which this backend implements the full linear.
-    available = {"A4W4_NVFP_DYNAMIC"} if get_backend() == "ptx" else SUPPORTED
+    available = SUPPORTED
+    if get_backend() == "ptx":
+        from gemlite.ptx.packing import VLLM_SCHEMES
+        available = VLLM_SCHEMES
     requested = {_ALIASES.get(n, n) for n in (names if names is not None else available)}
     unknown = requested - SUPPORTED
     if unknown:

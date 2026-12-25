@@ -185,7 +185,7 @@ def export(root, m, k, n, driver_ptx_version=None):
         raise ValueError("Expected an SM120 dense prefill GEMM")
     if min(m, k, n) <= 0 or k % 256 or max(m * n, m * k, k * n) >= 2**31:
         raise ValueError("Expected positive 32-bit dimensions and 16-aligned scale strides")
-    folder = Path(root) / "sm_120" / "a4w4_dense_nvfp4" / "references" / f"{m}x{k}x{n}"
+    folder = Path(root) / f"sm_{gpu.major}{gpu.minor}a" / "a4w4_dense_nvfp4" / "references" / f"{m}x{k}x{n}"
     if folder.exists():
         raise FileExistsError("A reference for this workload exists. Use a fresh export directory.")
     import pynvml as nv

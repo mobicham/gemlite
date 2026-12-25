@@ -13,8 +13,8 @@ Each module has 56 entry points covering input type, fused activation, contiguou
 The exact key is `M x input_stride x K x mode x dynamic x fused_alpha x aligned16`.
 See [runtime timing](../../../README.md#autotuning) and [export instructions](../../../README.md#reproduce-nvfp4-activation-ptx).
 
-The Glimmer 1.5 30B TP1 profile covers plain BF16 inputs of width 6,656 and fused SiLU-and-multiply inputs of width 39,936 producing K=19,968. Each of the 11 M buckets has results for static scaling, dynamic scaling, and dynamic scaling with fused GEMM alpha.
+The Glimmer 1.5 30B and 3B assistant profiles cover plain BF16 widths 1,536, 4,096, 6,144, 6,656, 8,960, 19,968 and 33,280. Fused SiLU-and-multiply takes width 39,936 and produces K=19,968. Each of the 11 M buckets covers static scaling, dynamic scaling and dynamic scaling with fused GEMM alpha.
 
-Gemma 4 adds 19 plain BF16 input widths and seven fused GELU-and-multiply layouts using the tanh approximation. For padded projections the key uses the original input stride and the padded K. Each layout covers the same 11 M buckets and three scale paths.
+Gemma 4 also uses fused GELU-and-multiply with the tanh approximation. Padded projections keep the original input stride and the padded K in the key.
 
-Independent 16-layer CUDA Graph benchmarks on eight RTX PRO 6000 GPUs selected the fastest measured candidate from `fast` and `max` sweeps. For batches that fit in L2, the score averages the medians from cold and pre-read runs.
+The selection process uses four `fast` and four `max` runs on separate RTX PRO 6000 GPUs. Disagreements are settled with 16-layer CUDA graphs on all eight cards. For batches that fit in L2, the score averages the medians from cold and pre-read runs.
